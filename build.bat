@@ -15,7 +15,7 @@ go version
 rem Needs Go 1.26+; an older Go fetches the right toolchain automatically.
 set GOTOOLCHAIN=auto
 set CGO_ENABLED=0
-set VERSION=0.1.1
+set VERSION=0.1.2
 echo Building IPMIConsole.exe ...
 go build -trimpath -ldflags "-H=windowsgui -s -w -X main.version=%VERSION%" -o "%~dp0IPMIConsole.exe" ./cmd/beefkvm
 if errorlevel 1 goto :fail
