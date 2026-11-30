@@ -84,6 +84,12 @@ type SessionSetup struct {
 	Nonce        [32]byte
 }
 
+// Connection types for Session.Capabilities / SessionSetup.Capabilities.
+const (
+	ConnCleartext uint32 = 1
+	ConnSSL       uint32 = 4
+)
+
 // SupportsSSL reports whether the SSL bit is set in the returned capabilities.
 // From VirtualMedia.java switch (getConnectionCapabilities()) case 4.
 func (s SessionSetup) SupportsSSL() bool { return s.Capabilities&0x04 != 0 }

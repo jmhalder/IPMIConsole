@@ -47,6 +47,7 @@ const (
 	idLogs       = 1024
 	idThemeLabel = 1030
 	idThemeCombo = 1031
+	idVMCrypto   = 1032
 
 	esNumber = 0x2000
 )
@@ -88,13 +89,15 @@ var managerLayout = []ctlSpec{
 	{idIPMIUser, "EDIT", "", wsTabStop | esAutoHScroll, wsExClientEdge, 360, 224, 320, 24, false},
 	{1109, "STATIC", "IPMI password", ssLeft, 0, 250, 260, 105, 18, false},
 	{idIPMIPass, "EDIT", "", wsTabStop | esAutoHScroll | esPassword, wsExClientEdge, 360, 256, 320, 24, false},
-	{1110, "STATIC", "Certificate", ssLeft, 0, 250, 292, 105, 18, false},
-	{idCertText, "STATIC", "", ssLeft | ssNoPrefix, 0, 360, 292, 248, 36, false},
-	{idForget, "BUTTON", "&Forget", wsTabStop | bsPushButton, 0, 614, 288, 66, 26, false},
-	{idConnect, "BUTTON", "&Connect", wsTabStop | bsDefPushButton, 0, 360, 338, 104, 30, false},
-	{idSave, "BUTTON", "&Save", wsTabStop | bsPushButton, 0, 472, 338, 92, 30, false},
-	{idDisconnect, "BUTTON", "D&isconnect", wsTabStop | bsPushButton, 0, 572, 338, 108, 30, false},
-	{idStatus, "STATIC", "", ssLeft | ssNoPrefix, 0, 250, 378, 430, 52, false},
+	{1111, "STATIC", "Media encryption", ssLeft, 0, 250, 292, 105, 18, false},
+	{idVMCrypto, "COMBOBOX", "", wsTabStop | cbsDropDownList | wsVScroll, 0, 360, 288, 320, 200, false},
+	{1110, "STATIC", "Certificate", ssLeft, 0, 250, 324, 105, 18, false},
+	{idCertText, "STATIC", "", ssLeft | ssNoPrefix, 0, 360, 324, 248, 36, false},
+	{idForget, "BUTTON", "&Forget", wsTabStop | bsPushButton, 0, 614, 320, 66, 26, false},
+	{idConnect, "BUTTON", "&Connect", wsTabStop | bsDefPushButton, 0, 360, 370, 104, 30, false},
+	{idSave, "BUTTON", "&Save", wsTabStop | bsPushButton, 0, 472, 370, 92, 30, false},
+	{idDisconnect, "BUTTON", "D&isconnect", wsTabStop | bsPushButton, 0, 572, 370, 108, 30, false},
+	{idStatus, "STATIC", "", ssLeft | ssNoPrefix, 0, 250, 410, 430, 56, false},
 }
 
 const managerClientW, managerClientH = 696, 478
@@ -103,6 +106,12 @@ var themeChoices = []struct{ value, label string }{
 	{themeAuto, "Follow Windows setting"},
 	{themeLight, "Light"},
 	{themeDark, "Dark"},
+}
+
+var vmCryptoModes = []struct{ value, label string }{
+	{"", "Normal (strongest the BMC offers)"},
+	{"fast", "Fast (lighter cipher, login still encrypted)"},
+	{"none", "None (fastest; login is NOT encrypted)"},
 }
 
 var ipmiModes = []struct{ value, label string }{
@@ -134,6 +143,7 @@ type nativeManager struct {
 
 	themeMode string
 	pal       *palette
+	vmSel     int // current Media encryption choice, to undo a declined "None"
 }
 
 var (
@@ -189,6 +199,10 @@ func runNativeManager() {
 	for _, mode := range ipmiModes {
 		sendMsg(m.ctl[idIPMIMode], cbAddString, 0, uintptr(unsafe.Pointer(u16(mode.label))))
 	}
+	for _, mode := range vmCryptoModes {
+		sendMsg(m.ctl[idVMCrypto], cbAddString, 0, uintptr(unsafe.Pointer(u16(mode.label))))
+	}
+	sendMsg(m.ctl[idVMCrypto], cbSetCurSel, 0, 0)
 	for i, t := range themeChoices {
 		sendMsg(m.ctl[idThemeCombo], cbAddString, 0, uintptr(unsafe.Pointer(u16(t.label))))
 		if t.value == m.themeMode {
@@ -381,6 +395,10 @@ func (m *nativeManager) onCommand(id, code int) {
 		if code == cbnSelChange {
 			m.syncIPMIFields()
 		}
+	case idVMCrypto:
+		if code == cbnSelChange {
+			m.changeVMCrypto()
+		}
 	case idNew:
 		m.newProfile()
 	case idDelete:
@@ -531,6 +549,8 @@ func (m *nativeManager) newProfile() {
 	m.setCue(idIPMIPass, "")
 	sendMsg(m.ctl[idRemember], bmSetCheck, 0, 0)
 	sendMsg(m.ctl[idIPMIMode], cbSetCurSel, 0, 0)
+	sendMsg(m.ctl[idVMCrypto], cbSetCurSel, 0, 0)
+	m.vmSel = 0
 	m.syncIPMIFields()
 	m.showCert(profile{})
 	m.refreshList()
@@ -573,6 +593,13 @@ func (m *nativeManager) selectProfile(id string) {
 			sendMsg(m.ctl[idIPMIMode], cbSetCurSel, uintptr(i), 0)
 		}
 	}
+	m.vmSel = 0
+	for i, mode := range vmCryptoModes {
+		if mode.value == p.VMCrypto {
+			m.vmSel = i
+		}
+	}
+	sendMsg(m.ctl[idVMCrypto], cbSetCurSel, uintptr(m.vmSel), 0)
 	m.syncIPMIFields()
 	m.showCert(p)
 	m.refreshList()
@@ -593,6 +620,27 @@ func (m *nativeManager) showCert(p profile) {
 	setText(m.ctl[idCertText], "Trusted ✓  SHA-256 "+short)
 }
 
+// changeVMCrypto records a new Media encryption choice, confirming "None"
+// first because it exposes the BMC login.
+func (m *nativeManager) changeVMCrypto() {
+	i, _, _ := procSendMessageW.Call(m.ctl[idVMCrypto], cbGetCurSel, 0, 0)
+	n := int(i)
+	if n < 0 || n >= len(vmCryptoModes) || n == m.vmSel {
+		return
+	}
+	if vmCryptoModes[n].value == "none" && msgBox(m.hwnd,
+		"With no encryption, mounted images AND this BMC's username and password cross the network unencrypted "+
+			"every time you mount media, so anyone who can capture that traffic can read them.\n\n"+
+			"Use this only on a network you trust. If the BMC refuses cleartext, IPMI Console uses normal encryption.\n\n"+
+			"Turn off encryption for virtual media on this connection?",
+		"IPMI Console", mbYesNo|mbIconWarning|mbDefButton2) != idYes {
+		sendMsg(m.ctl[idVMCrypto], cbSetCurSel, uintptr(m.vmSel), 0)
+		return
+	}
+	m.vmSel = n
+	m.status("Media encryption takes effect the next time you connect to this BMC.")
+}
+
 // saveForm validates and stores the form, like the web manager's Save.
 func (m *nativeManager) saveForm() (profile, error) {
 	port, _ := strconv.Atoi(strings.TrimSpace(getText(m.ctl[idPort])))
@@ -609,6 +657,7 @@ func (m *nativeManager) saveForm() (profile, error) {
 		User:     getText(m.ctl[idUser]),
 		IPMIMode: mode,
 		IPMIUser: getText(m.ctl[idIPMIUser]),
+		VMCrypto: vmCryptoModes[m.vmSel].value,
 	}
 	p.normalize()
 	if p.Host == "" {
@@ -832,6 +881,7 @@ func (m *nativeManager) launch(p profile, pass, ipmiUser, ipmiPass string) {
 	)
 	cmd.Env = append(filteredEnv(),
 		"BMC_HOST="+p.Host, "BMC_USER="+p.User, "BMC_PASS="+pass, "BMC_PIN="+p.Pin,
+		"BMC_VM_CRYPTO="+p.VMCrypto,
 		"BMC_IPMI_USER="+ipmiUser, "BMC_IPMI_PASS="+ipmiPass,
 		"BEEFKVM_UI=native", "BEEFKVM_TITLE="+p.Name,
 		"BEEFKVM_DATADIR="+m.l.dataDir, "BEEFKVM_LOGPATH="+logPath,

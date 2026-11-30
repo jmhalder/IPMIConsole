@@ -73,6 +73,9 @@ type profile struct {
 	IPMIUser string `json:"ipmiUser,omitempty"`
 	Pin      string `json:"pin,omitempty"`
 	PinInfo  string `json:"pinInfo,omitempty"` // subject / expiry seen when trusted
+	// VMCrypto trades virtual-media encryption for speed: "" normal,
+	// "fast" (cheapest TLS cipher) or "none" (cleartext, login included).
+	VMCrypto string `json:"vmCrypto,omitempty"`
 }
 
 func (p *profile) normalize() {
@@ -91,6 +94,7 @@ func (p *profile) normalize() {
 	default:
 		p.IPMIMode = "same"
 	}
+	p.VMCrypto = normalizeVMCrypto(p.VMCrypto)
 }
 
 type session struct {
@@ -363,6 +367,9 @@ func (l *launcher) handleSave(w http.ResponseWriter, r *http.Request) {
 		} else {
 			p.Pin, p.PinInfo = old.Pin, old.PinInfo
 		}
+		// The browser manager has no Media encryption control; keep the
+		// native manager's choice.
+		p.VMCrypto = old.VMCrypto
 	} else {
 		p.Pin, p.PinInfo = "", ""
 	}
@@ -701,6 +708,7 @@ func (l *launcher) startSession(p profile, pass, ipmiUser, ipmiPass string) (*se
 		"BMC_USER="+p.User,
 		"BMC_PASS="+pass,
 		"BMC_PIN="+p.Pin,
+		"BMC_VM_CRYPTO="+p.VMCrypto,
 		"BMC_IPMI_USER="+ipmiUser,
 		"BMC_IPMI_PASS="+ipmiPass,
 		"BEEFKVM_TOKEN="+token,

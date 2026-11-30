@@ -51,6 +51,18 @@ var bmcCipherSuites = []uint16{
 	0x00ff, // TLS_EMPTY_RENEGOTIATION_INFO_SCSV
 }
 
+// fastCipherSuites puts the ciphers cheapest for the BMC's ARM9 CPU first:
+// RC4-SHA, then AES128-SHA, ahead of the AES256-SHA it otherwise picks. The
+// rest of the list is kept, since the BMC refuses short hellos. Used only for
+// the virtual-media connection when its profile asks for speed over strength.
+var fastCipherSuites = []uint16{
+	0x0005, // TLS_RSA_WITH_RC4_128_SHA
+	0x002f, // TLS_RSA_WITH_AES_128_CBC_SHA
+	0xc00a, 0xc014, 0x0039, 0xc009, 0xc013, 0x0033,
+	0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
+	0x00ff,
+}
+
 // FingerprintSHA256 returns the lowercase hex SHA-256 of the DER form of a
 // certificate.
 func FingerprintSHA256(cert *x509.Certificate) string {
@@ -61,7 +73,7 @@ func FingerprintSHA256(cert *x509.Certificate) string {
 // PinFromServer opens a one-shot TLS session and returns the leaf-cert
 // SHA-256 fingerprint. The raw connection is consumed; the caller closes it.
 func PinFromServer(raw net.Conn, serverName string) (string, error) {
-	c, err := handshake(raw, serverName, "")
+	c, err := handshake(raw, serverName, "", bmcCipherSuites)
 	if err != nil {
 		return "", err
 	}
@@ -95,18 +107,38 @@ func LastLeaf() *x509.Certificate {
 // serverName is unused on the wire (SNI is omitted for BMC compatibility) but
 // kept in the signature for symmetry with other TLS helpers.
 func UpgradeToTLS(raw net.Conn, serverName, expectedFingerprint string) (net.Conn, error) {
-	c, err := handshake(raw, serverName, expectedFingerprint)
+	c, err := handshake(raw, serverName, expectedFingerprint, bmcCipherSuites)
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-func handshake(raw net.Conn, serverName, expectedFingerprint string) (*utls.UConn, error) {
+// UpgradeToTLSFast is UpgradeToTLS offering the cheapest ciphers first
+// (fastCipherSuites). The certificate is still pinned.
+func UpgradeToTLSFast(raw net.Conn, serverName, expectedFingerprint string) (net.Conn, error) {
+	c, err := handshake(raw, serverName, expectedFingerprint, fastCipherSuites)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// CipherName names the cipher suite negotiated on a connection returned by
+// UpgradeToTLS or UpgradeToTLSFast, or "" for any other connection.
+func CipherName(c net.Conn) string {
+	u, ok := c.(*utls.UConn)
+	if !ok {
+		return ""
+	}
+	return utls.CipherSuiteName(u.ConnectionState().CipherSuite)
+}
+
+func handshake(raw net.Conn, serverName, expectedFingerprint string, suites []uint16) (*utls.UConn, error) {
 	cfg := &utls.Config{
 		MinVersion:         utls.VersionTLS10,
 		MaxVersion:         utls.VersionTLS10,
-		CipherSuites:       bmcCipherSuites,
+		CipherSuites:       suites,
 		InsecureSkipVerify: true,
 		Renegotiation:      utls.RenegotiateFreelyAsClient,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -147,7 +179,7 @@ func handshake(raw net.Conn, serverName, expectedFingerprint string) (*utls.UCon
 	spec := &utls.ClientHelloSpec{
 		TLSVersMin:         utls.VersionTLS10,
 		TLSVersMax:         utls.VersionTLS10,
-		CipherSuites:       bmcCipherSuites,
+		CipherSuites:       suites,
 		CompressionMethods: []byte{0}, // null compression
 		Extensions: []utls.TLSExtension{
 			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}}, // uncompressed

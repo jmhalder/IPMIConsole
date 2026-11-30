@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,6 +85,7 @@ func main() {
 		// have IPMI privileges too. Empty user disables sensors + SEL.
 		ipmiUser    = flag.String("ipmi-user", envOr("BMC_IPMI_USER", envOr("BMC_USER", "")), "IPMI user (empty disables /api/sensors + /api/sel)")
 		ipmiPass    = flag.String("ipmi-pass", envOr("BMC_IPMI_PASS", envOr("BMC_PASS", "")), "IPMI password")
+		vmCrypto    = flag.String("vm-crypto", envOr("BMC_VM_CRYPTO", ""), "virtual media encryption: normal (default), fast (cheapest TLS cipher) or none (cleartext, login included)")
 		showVersion = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -124,6 +126,7 @@ func main() {
 		user:    *user,
 		pass:    *pass,
 		pin:     *pin,
+		vmMode:  normalizeVMCrypto(*vmCrypto),
 		fb:      video.NewFramebuffer(w, h),
 		dec15:   video.NewDecoder(video.Depth15),
 		dec21:   video.NewDecoder(video.Depth21),
@@ -216,6 +219,7 @@ func main() {
 
 type bridge struct {
 	bmcAddr, host, user, pass, pin string
+	vmMode                         string // virtual media encryption: "", "fast" or "none"
 	initW, initH                   int
 	token                          string // required for all HTTP + WS reqs
 
@@ -689,21 +693,65 @@ func (b *bridge) mountMediaSubchannel(media *vm.Media) (*mount, error) {
 // session is accepted exactly like the ikvm-vm CLI. The BMC allows this
 // alongside the live KVM video session.
 func (b *bridge) openVMSession() (net.Conn, error) {
+	// The profile can trade encryption for speed on this connection: the
+	// BMC's ARM9 CPU spends much of a transfer decrypting. If the BMC refuses
+	// the lighter mode, fall back to the normal one.
+	if b.vmMode != "" {
+		conn, err := b.openVMSessionMode(b.vmMode)
+		if err == nil {
+			return conn, nil
+		}
+		log.Printf("bridge: virtual media: %s mode not accepted (%v); using normal encryption", b.vmMode, err)
+	}
+	return b.openVMSessionMode("")
+}
+
+// openVMSessionMode opens the virtual-media session with one encryption
+// mode: "" (TLS, the BMC's usual cipher), "fast" (TLS offering RC4 and
+// AES-128 first) or "none" (offer cleartext only; the login travels
+// unencrypted too).
+func (b *bridge) openVMSessionMode(mode string) (net.Conn, error) {
+	upgrade := tlsdial.UpgradeToTLS
+	var caps uint32
+	switch mode {
+	case "fast":
+		upgrade = tlsdial.UpgradeToTLSFast
+	case "none":
+		upgrade = tlsdial.UpgradeToTLSFast // if the BMC insists on TLS anyway
+		caps = apcp.ConnCleartext
+	}
 	sess := &apcp.Session{
 		Dial: func() (net.Conn, error) {
 			return net.DialTimeout("tcp", b.bmcAddr, 10*time.Second)
 		},
 		UpgradeTLS: func(raw net.Conn) (net.Conn, error) {
-			return tlsdial.UpgradeToTLS(raw, b.host, b.pin)
+			return upgrade(raw, b.host, b.pin)
 		},
-		Type:     apcp.SessionTypeVM,
-		Username: b.user,
-		Password: b.pass,
+		Type:         apcp.SessionTypeVM,
+		Username:     b.user,
+		Password:     b.pass,
+		Capabilities: caps,
 	}
 	if err := sess.Open(); err != nil {
 		return nil, err
 	}
+	if sess.Setup.SupportsSSL() {
+		log.Printf("bridge: virtual media connection: TLS 1.0, %s", tlsdial.CipherName(sess.Conn))
+	} else {
+		log.Printf("bridge: virtual media connection: cleartext (no encryption)")
+	}
 	return sess.Conn, nil
+}
+
+// normalizeVMCrypto maps the profile / flag value to "", "fast" or "none".
+func normalizeVMCrypto(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "fast":
+		return "fast"
+	case "none", "off", "cleartext":
+		return "none"
+	}
+	return ""
 }
 
 // readVideoLoop consumes AVPT frames from the video socket, decoding tile

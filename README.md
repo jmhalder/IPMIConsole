@@ -56,7 +56,13 @@ The code also builds on Linux and macOS. There it runs the original beefkvm brow
 2. Enter a name, the BMC's address, the username and the password. **New** adds another connection.
 3. Optionally tick **Remember password**. It's stored in **Windows Credential Manager** (*Control Panel → Credential Manager → Windows Credentials*, entries starting `IPMIConsole/`), never in a file.
 4. **IPMI login** controls power, boot device and status. It can use the console login, a separate IPMI login, or be off.
-5. Click **Connect**, press Enter, or double-click the connection. On the first connection you're shown the BMC's certificate fingerprint to confirm. After that the app refuses to connect if the certificate changes.
+5. **Media encryption** sets how the virtual-media connection is protected. The BMC's small CPU spends much of a transfer decrypting, so less encryption means faster images:
+   - **Normal** (default) uses the strongest cipher the BMC picks (AES-256).
+   - **Fast** offers lighter ciphers first (RC4, then AES-128). The login stays encrypted and the certificate is still checked.
+   - **None** asks for an unencrypted connection, a mode the BMC's own Java client supports. It's the fastest, but the BMC username and password cross the network unencrypted each time you mount media, so use it only on a network you trust.
+
+   If the BMC refuses Fast or None, the app uses Normal. The log shows which was used. The video/keyboard connection is always encrypted normally.
+6. Click **Connect**, press Enter, or double-click the connection. On the first connection you're shown the BMC's certificate fingerprint to confirm. After that the app refuses to connect if the certificate changes.
 
 **Theme** (bottom left) follows the Windows light/dark setting by default. You can also pick Light or Dark.
 
@@ -120,6 +126,7 @@ If something doesn't work, open the connection's log (**View → Open log**) and
 
 - If you used the Java clients, delete the `.jnlp` files and change the BMC password: those files contain it in plain text.
 - The native app opens no network ports. `--web` listens on `127.0.0.1` only, with a random per-run token.
+- **Media encryption: None** sends the BMC login in the clear along with the image data. Fast and Normal keep it encrypted.
 - The BMC only speaks TLS 1.0 with a self-signed certificate. Certificate pinning is the real protection, so don't accept a "certificate has changed" warning unless you know why it changed.
 
 ## Docs

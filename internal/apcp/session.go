@@ -46,6 +46,12 @@ type Session struct {
 	Username, Password string
 	// Preempt kicks any existing session on the same channel if true.
 	Preempt bool
+	// Capabilities are the connection types offered in the SessionRequest
+	// (com.avocent.vm.VirtualMedia CONNECTION_TYPE_*: 1 cleartext TCP,
+	// 2 Avocent RC4, 4 SSL, 8 SSL with client cert). 0 means 5, cleartext
+	// or SSL, as the Java clients send; the BMC picks one and reports it in
+	// SessionSetup.Capabilities.
+	Capabilities uint32
 
 	// State visible after Open returns.
 	Conn             net.Conn // authenticated stream, use for Reads/Writes
@@ -83,11 +89,15 @@ func (s *Session) Open() error {
 	if s.Type == SessionTypeKVM || s.Type == SessionTypeKVMVMSubchannel {
 		f2, f3 = 2, 34
 	}
+	caps := s.Capabilities
+	if caps == 0 {
+		caps = ConnCleartext | ConnSSL
+	}
 	req := SessionRequest{
 		SessionType: byte(s.Type),
 		Field2:      f2,
 		Field3:      f3,
-		Capability:  5,
+		Capability:  caps,
 		Nonce:       s.ClientRandom,
 		NonceLen:    32,
 	}
@@ -105,6 +115,9 @@ func (s *Session) Open() error {
 	}
 	s.Setup = setup
 
+	if !setup.SupportsSSL() && setup.Capabilities&ConnCleartext == 0 {
+		return fmt.Errorf("apcp.Session: BMC accepted none of the offered connection types (offered %d, got %d)", caps, setup.Capabilities)
+	}
 	conn := raw
 	if setup.SupportsSSL() {
 		if s.UpgradeTLS == nil {
