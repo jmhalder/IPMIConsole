@@ -49,10 +49,19 @@ const appName = "IPMIConsole"
 
 func launcherRequested() bool {
 	if len(os.Args) > 1 {
-		return os.Args[1] == "--gui" || os.Args[1] == "-gui"
+		return os.Args[1] == "--gui" || os.Args[1] == "-gui" || webUIRequested()
 	}
 	return os.Getenv("BMC_HOST") == ""
 }
+
+// webUIRequested: "--web" forces the browser-based manager on Windows.
+func webUIRequested() bool {
+	return len(os.Args) > 1 && (os.Args[1] == "--web" || os.Args[1] == "-web")
+}
+
+// nativeReadyLine is printed on stdout by a console process once the BMC
+// session is up and its native window is about to open.
+const nativeReadyLine = "IPMICONSOLE-READY"
 
 type profile struct {
 	ID       string `json:"id"`

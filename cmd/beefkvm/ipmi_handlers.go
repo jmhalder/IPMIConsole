@@ -55,6 +55,22 @@ func (s *ipmiState) ensure() (*ipmi.Client, []ipmi.Sensor, error) {
 	return s.client, s.sensors, nil
 }
 
+// ensureClient opens the IPMI session if needed, without the (slow) sensor
+// scan that ensure() does. Used for power control from the native console.
+func (s *ipmiState) ensureClient() (*ipmi.Client, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.open {
+		c, err := ipmi.Open(s.host, s.user, s.pass)
+		if err != nil {
+			return nil, err
+		}
+		s.client = c
+		s.open = true
+	}
+	return s.client, nil
+}
+
 // readSnapshot pulls Get Sensor Reading for every cached SDR. Returns a
 // slice suitable for JSON encoding to the browser.
 func (s *ipmiState) readSnapshot() ([]ipmi.Reading, error) {

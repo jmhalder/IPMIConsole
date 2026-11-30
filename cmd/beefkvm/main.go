@@ -35,6 +35,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -59,7 +60,13 @@ func main() {
 	// connection manager instead of a single console session. The manager
 	// re-executes this binary in console mode for each BMC it connects to.
 	if launcherRequested() {
-		runLauncher()
+		// Windows: native connection manager (no browser). Elsewhere, or
+		// with --web, the browser-based manager.
+		if nativeUIAvailable() && !webUIRequested() {
+			runNativeManager()
+		} else {
+			runLauncher()
+		}
 		return
 	}
 	var (
@@ -134,7 +141,6 @@ func main() {
 	}
 	// pushLoop feeds the framebuffer to browser WebSockets; start it once so it
 	// survives BMC reconnects. superviseBMC re-establishes a dropped session.
-	go bridge.pushLoop()
 	go bridge.superviseBMC()
 
 	// If --iso given, open a KVM-VM subchannel (SessionType=4) to mount
@@ -153,6 +159,15 @@ func main() {
 	if *ipmiUser != "" && *ipmiPass != "" {
 		bridge.ipmi = newIPMI(*host, *ipmiUser, *ipmiPass)
 	}
+
+	// Started by the native connection manager: show the console in a native
+	// window (no HTTP server, no browser). Tell the manager we're up first.
+	if os.Getenv("BEEFKVM_UI") == "native" && nativeUIAvailable() {
+		fmt.Println(nativeReadyLine)
+		runNativeConsole(bridge)
+		return
+	}
+	go bridge.pushLoop() // browser mode: stream framebuffer diffs to WebSockets
 
 	sub, _ := fs.Sub(webFS, "web")
 	// no-store on static assets so browsers never serve a stale index.html
@@ -240,6 +255,56 @@ type bridge struct {
 	// it lands, chassis control (Track B). nil when the operator hasn't
 	// supplied an IPMI user (--ipmi-user or BMC_IPMI_USER).
 	ipmi *ipmiState
+
+	// connState is a short human-readable session state for the native UI
+	// ("connected", "reconnecting…").
+	connState atomic.Value
+}
+
+func (b *bridge) setConnState(s string) { b.connState.Store(s) }
+
+func (b *bridge) connStateString() string {
+	if s, ok := b.connState.Load().(string); ok {
+		return s
+	}
+	return "connecting…"
+}
+
+// sendInput writes one input frame (key/mouse) on the current session.
+func (b *bridge) sendInput(frame []byte) error {
+	sess := b.sess
+	if sess == nil || sess.Conn == nil {
+		return fmt.Errorf("not connected")
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	_, err := sess.Conn.Write(frame)
+	return err
+}
+
+// currentMount returns the mounted virtual drive, if any.
+func (b *bridge) currentMount() *mount {
+	b.mountsMu.Lock()
+	defer b.mountsMu.Unlock()
+	for _, m := range b.mounts {
+		return m
+	}
+	return nil
+}
+
+// unmountMedia detaches a drive: announce VDISK_RELEASE, then close the
+// subchannel, which ends its Run loop and removes it from b.mounts.
+func (b *bridge) unmountMedia(driveID uint16) error {
+	b.mountsMu.Lock()
+	m, ok := b.mounts[driveID]
+	b.mountsMu.Unlock()
+	if !ok {
+		return fmt.Errorf("no such mount")
+	}
+	if err := m.sess.Detach(m.driveID); err != nil {
+		log.Printf("bridge: detach: %v", err)
+	}
+	return m.conn.Close()
 }
 
 // mount tracks a single active virtual-media attachment over a KVM-VM
@@ -334,6 +399,7 @@ func (b *bridge) connectBMC() error {
 		return err
 	}
 	b.sess = sess
+	b.setConnState("connected")
 	log.Printf("bridge: KVM session ready (server v%d.%d) status=%d flags=0x%04x companion=%v",
 		sess.Setup.VersionMajor, sess.Setup.VersionMinor,
 		sess.KVMLoginResponse.Status, sess.KVMLoginResponse.Flags,
@@ -435,6 +501,7 @@ func (b *bridge) superviseBMC() {
 	for {
 		<-b.sessDead
 		log.Printf("bridge: BMC session lost — reconnecting")
+		b.setConnState("reconnecting…")
 		b.teardownSession()
 		backoff := time.Second
 		for {
@@ -447,6 +514,7 @@ func (b *bridge) superviseBMC() {
 				continue
 			}
 			log.Printf("bridge: BMC session re-established")
+			b.setConnState("connected")
 			break
 		}
 	}
