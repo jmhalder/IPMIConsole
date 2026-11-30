@@ -315,14 +315,21 @@ func (d *AvocentDecoder) decodeBody(fb *Framebuffer, payload []byte) int {
 // bb/cb are the TILE width/height — not the framebuffer. Wrapping at the
 // framebuffer width smears dirty-rectangle tiles horizontally (ghosting).
 // Falls back to the framebuffer size if the tile dims are missing/zero.
+//
+// The row count rounds the height UP to whole MCUs: the reference client's
+// d.a(width,height) sets cb = 608 for a 600-line screen in 16x16 mode (and
+// rounds other heights up to a multiple of 16), so the BMC sends a final,
+// half-off-screen MCU row. Rounding down wrapped that row onto the top of the
+// screen: the bottom lines' content plus a green bar across lines 8-15.
+// Pixels past the screen edge are clipped by the painters.
 func (d *AvocentDecoder) advancePos(fbW, fbH int) {
 	wCols := d.tileW / d.q
-	hRows := d.tileH / d.q
+	hRows := (d.tileH + d.q - 1) / d.q
 	if wCols <= 0 {
 		wCols = fbW / d.q
 	}
 	if hRows <= 0 {
-		hRows = fbH / d.q
+		hRows = (fbH + d.q - 1) / d.q
 	}
 	d.jb++
 	if d.jb >= wCols {

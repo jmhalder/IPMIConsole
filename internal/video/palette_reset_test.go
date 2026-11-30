@@ -68,3 +68,28 @@ func TestPaletteCacheResetsEachPacket(t *testing.T) {
 		t.Fatalf("default slot 0 isn't black: %08x", black)
 	}
 }
+
+// A 600-line screen in 16x16 mode has 37.5 MCU rows. The BMC sends 38, and
+// the last one must stay at the bottom (clipped), not wrap onto the top.
+func TestPartialLastMCURowDoesNotWrap(t *testing.T) {
+	d := NewAvocentDecoder()
+	d.q = 16
+	d.tileW, d.tileH = 800, 600
+	d.jb, d.kb = 49, 36 // last MCU of row 36 (lines 576-591)
+	d.advancePos(800, 600)
+	if d.jb != 0 || d.kb != 37 {
+		t.Fatalf("after row 36: jb,kb = %d,%d, want 0,37 (lines 592-607)", d.jb, d.kb)
+	}
+	d.jb = 49
+	d.advancePos(800, 600)
+	if d.jb != 0 || d.kb != 0 {
+		t.Fatalf("after row 37: jb,kb = %d,%d, want 0,0", d.jb, d.kb)
+	}
+	// Whole-MCU heights are unchanged: 768/16 = 48 rows.
+	d.tileW, d.tileH = 1024, 768
+	d.jb, d.kb = 63, 47
+	d.advancePos(1024, 768)
+	if d.jb != 0 || d.kb != 0 {
+		t.Fatalf("1024x768 wrap: jb,kb = %d,%d, want 0,0", d.jb, d.kb)
+	}
+}
