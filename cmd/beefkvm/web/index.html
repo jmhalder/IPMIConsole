@@ -20,6 +20,8 @@
   #key-bar button.mod.held { background: #4a90e2; color: #fff; border-color: #6ab0ff; }
   #key-bar .sep { width: 1px; height: 20px; background: #333; margin: 0 4px; }
   #key-bar .label { color: #777; font-size: 11px; }
+  #key-bar button.toggle.on { background: #4a90e2; color: #fff; border-color: #6ab0ff; }
+  #screen.fit { image-rendering: auto; } /* smooth when scaled by a fractional factor */
   #main { flex: 1; display: flex; justify-content: center; align-items: center; overflow: hidden; }
   #main.media-view { display: block; overflow: auto; padding: 16px 24px; }
   #screen { border: 1px solid #444; image-rendering: pixelated; image-rendering: crisp-edges; }
@@ -84,7 +86,6 @@
 <body>
 <div id="wrap">
   <header>
-    <span>beefkvm</span>
     <span id="status" class="status disconnected">connecting…</span>
     <span id="dims"></span>
     <span style="flex: 1"></span>
@@ -110,7 +111,6 @@
     <button id="tab-events" data-panel="panel-events">Events</button>
     <button id="tab-system" data-panel="panel-system">System</button>
     <button id="tab-serial" data-panel="panel-serial">Serial</button>
-    <button id="tab-users" data-panel="panel-users">Users</button>
     <button id="tab-network" data-panel="panel-network">Network</button>
   </nav>
   <div id="key-bar" role="toolbar" aria-label="Keyboard macros">
@@ -131,6 +131,8 @@
     <button data-combo="224,226,42">C-A-Bksp</button>
     <span class="sep"></span>
     <button id="paste-btn">Paste…</button>
+    <span style="flex:1"></span>
+    <button id="fit-btn" class="toggle" title="Scale the remote screen to fill the window, keeping its aspect ratio. Off = sharp whole-number scaling.">Fit to window</button>
   </div>
   <div id="main">
     <div id="panel-console">
@@ -204,39 +206,6 @@
       </div>
       <pre id="term" tabindex="0" spellcheck="false"></pre>
       <div class="info" style="margin-top:6px;">Click the terminal to type. Serial output appears only if the target OS has a serial console (getty) on this port.</div>
-    </div>
-    <div id="panel-users" class="panel-hidden">
-      <div class="events-actions">
-        <button id="users-refresh">Refresh</button>
-        <span class="info" id="users-msg"></span>
-      </div>
-      <table class="events">
-        <thead><tr>
-          <th style="width:50px;">ID</th><th style="width:160px;">Name</th>
-          <th style="width:120px;">Privilege</th><th style="width:90px;">Enabled</th>
-          <th style="width:90px;">IPMI msg</th><th></th>
-        </tr></thead>
-        <tbody id="users-body">
-          <tr><td colspan="6" style="color:#666;padding:12px;">No users loaded.</td></tr>
-        </tbody>
-      </table>
-      <div id="users-edit" style="margin-top:16px; display:none;">
-        <h3 style="font-size:12px;text-transform:uppercase;color:#888;">Edit user <span id="ue-id"></span></h3>
-        <div class="media-actions">
-          <input type="text" id="ue-name" placeholder="username" maxlength="16">
-          <input type="password" id="ue-pass" placeholder="new password (blank = keep)" maxlength="16">
-          <select id="ue-priv">
-            <option value="4">Administrator</option>
-            <option value="3">Operator</option>
-            <option value="2">User</option>
-            <option value="15">No Access</option>
-          </select>
-          <label><input type="checkbox" id="ue-enabled"> enabled</label>
-          <button id="ue-apply">Apply</button>
-          <button id="ue-cancel">Cancel</button>
-        </div>
-        <div class="info" id="ue-msg"></div>
-      </div>
     </div>
     <div id="panel-network" class="panel-hidden">
       <div class="events-actions">
@@ -335,25 +304,49 @@ function connect() {
   };
 }
 
-// fitCanvas sizes the canvas element so each source pixel maps to a WHOLE
-// number of device pixels. Without this, the 1024x768 backing store is
-// stretched to fill the container at a fractional ratio — and on a Retina
-// display (dpr=2) that fractional upscale blurs the crisp console text even
-// with image-rendering:pixelated. Snapping to an integer device-pixel scale
-// keeps text sharp. The pixel DATA is already correct (verified byte-identical
-// to the server PNG); this only fixes how it's displayed.
+// fitCanvas sizes the canvas element for the available space.
+//  • Fit to window (default): largest size that fits, any scale factor, aspect
+//    ratio preserved, smoothed. Best use of the window.
+//  • Off: largest WHOLE number of device pixels per source pixel (at least 1),
+//    rendered pixelated — the sharpest text, but may leave unused space.
+// The backing store always stays at the BMC's native resolution; only the CSS
+// size changes, and mouse coordinates are mapped back through
+// getBoundingClientRect, so input stays accurate in either mode.
+let fitMode = true;
+try { fitMode = localStorage.getItem('ipmiconsole.fit') !== '0'; } catch (_) {}
 function fitCanvas() {
   const dpr = window.devicePixelRatio || 1;
   const avail = document.getElementById('main'); // flex container with real size
-  const availW = avail.clientWidth || window.innerWidth;
-  const availH = avail.clientHeight || window.innerHeight;
-  // Largest integer device-pixel scale that still fits, at least 1.
-  const scaleDev = Math.max(1, Math.floor(Math.min(
-    (availW * dpr) / canvas.width,
-    (availH * dpr) / canvas.height)));
-  canvas.style.width = ((canvas.width * scaleDev) / dpr) + 'px';
-  canvas.style.height = ((canvas.height * scaleDev) / dpr) + 'px';
+  const availW = (avail.clientWidth || window.innerWidth) - 2;   // canvas border
+  const availH = (avail.clientHeight || window.innerHeight) - 2;
+  if (availW <= 0 || availH <= 0) return;
+  let cssW, cssH;
+  if (fitMode) {
+    const scale = Math.min(availW / canvas.width, availH / canvas.height);
+    cssW = Math.floor(canvas.width * scale);
+    cssH = Math.floor(canvas.height * scale);
+  } else {
+    const scaleDev = Math.max(1, Math.floor(Math.min(
+      (availW * dpr) / canvas.width,
+      (availH * dpr) / canvas.height)));
+    cssW = (canvas.width * scaleDev) / dpr;
+    cssH = (canvas.height * scaleDev) / dpr;
+  }
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  canvas.classList.toggle('fit', fitMode);
 }
+const fitBtn = document.getElementById('fit-btn');
+function syncFitBtn() { fitBtn.classList.toggle('on', fitMode); }
+fitBtn.addEventListener('click', () => {
+  fitMode = !fitMode;
+  try { localStorage.setItem('ipmiconsole.fit', fitMode ? '1' : '0'); } catch (_) {}
+  syncFitBtn(); fitCanvas();
+});
+syncFitBtn();
+// Refit when the window resizes AND when the toolbar wraps or panels change
+// height (those resize #main without a window resize event).
+if (window.ResizeObserver) new ResizeObserver(() => fitCanvas()).observe(document.getElementById('main'));
 window.addEventListener('resize', fitCanvas);
 fitCanvas();
 connect();
@@ -365,10 +358,12 @@ function send(msg) {
 // --- input handlers (console tab only) ---
 canvas.addEventListener('click', () => { canvas.focus(); captured = true; canvas.classList.add('captured'); });
 
+let lastMouseX = 0, lastMouseY = 0;
 canvas.addEventListener('mousemove', (e) => {
   const r = canvas.getBoundingClientRect();
   const x = Math.round((e.clientX - r.left) * fbW / r.width);
   const y = Math.round((e.clientY - r.top) * fbH / r.height);
+  lastMouseX = x; lastMouseY = y;
   send({ type: 'mouse', x, y, buttons: 0, wheel: 0 });
 });
 canvas.addEventListener('mousedown', (e) => {
@@ -386,7 +381,9 @@ canvas.addEventListener('mouseup', (e) => {
 });
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  send({ type: 'mouse', x: 0, y: 0, buttons: 0, wheel: e.deltaY > 0 ? -1 : 1 });
+  // Absolute protocol: send the current position, not 0,0 (which made the
+  // remote pointer jump to the top-left corner on every scroll).
+  send({ type: 'mouse', x: lastMouseX, y: lastMouseY, buttons: 0, wheel: e.deltaY > 0 ? -1 : 1 });
 }, { passive: false });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -609,7 +606,7 @@ document.getElementById('paste-btn').addEventListener('click', async () => {
 });
 
 // --- tab switching ---
-const panels = ['panel-console','panel-media','panel-sensors','panel-events','panel-system','panel-serial','panel-users','panel-network'];
+const panels = ['panel-console','panel-media','panel-sensors','panel-events','panel-system','panel-serial','panel-network'];
 const tabs = document.querySelectorAll('nav.tabs button');
 tabs.forEach(btn => {
   btn.addEventListener('click', () => {
@@ -638,7 +635,6 @@ tabs.forEach(btn => {
     if (btn.dataset.panel === 'panel-system') refreshSystem();
     if (btn.dataset.panel === 'panel-serial') serialConnect();
     else serialDisconnect();
-    if (btn.dataset.panel === 'panel-users') refreshUsers();
     if (btn.dataset.panel === 'panel-network') refreshNetwork();
   });
 });
@@ -689,71 +685,6 @@ document.getElementById('net-apply').addEventListener('click', async () => {
   } catch (e) { m.textContent = 'failed: ' + e.message; }
 });
 
-// --- users tab logic ---
-const usersBody = document.getElementById('users-body');
-const usersMsg = document.getElementById('users-msg');
-const PRIV_OPTS = { 4:'Administrator', 3:'Operator', 2:'User', 15:'No Access' };
-let usersCache = [];
-async function refreshUsers() {
-  usersMsg.textContent = 'loading…';
-  try {
-    const r = await fetch('/api/users' + tokenQuery(), { credentials: 'same-origin' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    usersCache = await r.json();
-    renderUsers();
-    usersMsg.textContent = '';
-  } catch (e) { usersMsg.textContent = 'failed: ' + e.message; }
-}
-function renderUsers() {
-  usersBody.innerHTML = usersCache.map(u => `
-    <tr>
-      <td>${escapeHTML(u.id)}</td>
-      <td class="mono">${u.name ? esc(u.name) : '<span style="color:#666;">(empty)</span>'}</td>
-      <td>${escapeHTML(u.privilege_name)}</td>
-      <td style="color:${u.enabled?'#7d7':'#888'}">${u.enabled?'yes':'no'}</td>
-      <td style="color:${u.msg_enabled?'#7d7':'#888'}">${u.msg_enabled?'yes':'no'}</td>
-      <td><button data-edit="${escapeHTML(u.id)}">Edit</button></td>
-    </tr>`).join('');
-  usersBody.querySelectorAll('button[data-edit]').forEach(b =>
-    b.addEventListener('click', () => editUser(+b.dataset.edit)));
-}
-const ue = id => document.getElementById(id);
-let ueCurrent = 0;
-function editUser(id) {
-  const u = usersCache.find(x => x.id === id); if (!u) return;
-  ueCurrent = id;
-  ue('ue-id').textContent = id;
-  ue('ue-name').value = u.name || '';
-  ue('ue-pass').value = '';
-  ue('ue-priv').value = String(u.privilege === 15 ? 15 : u.privilege);
-  ue('ue-enabled').checked = u.enabled;
-  ue('ue-msg').textContent = '';
-  ue('users-edit').style.display = 'block';
-}
-ue('ue-cancel').addEventListener('click', () => { ue('users-edit').style.display = 'none'; });
-ue('ue-apply').addEventListener('click', async () => {
-  const body = {
-    id: ueCurrent,
-    name: ue('ue-name').value,
-    privilege: parseInt(ue('ue-priv').value, 10),
-    enabled: ue('ue-enabled').checked,
-  };
-  const pass = ue('ue-pass').value;
-  if (pass) body.password = pass;
-  ue('ue-msg').textContent = 'applying…';
-  try {
-    const r = await fetch('/api/users' + tokenQuery(), {
-      method: 'POST', credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
-    if (!r.ok) throw new Error((await r.json()).error || ('HTTP ' + r.status));
-    usersCache = await r.json();
-    renderUsers();
-    ue('ue-msg').textContent = 'applied.';
-    ue('users-edit').style.display = 'none';
-  } catch (e) { ue('ue-msg').textContent = 'failed: ' + e.message; }
-});
-document.getElementById('users-refresh').addEventListener('click', refreshUsers);
 
 // --- serial (SOL) tab: minimal terminal over /ws/sol ---
 const term = document.getElementById('term');

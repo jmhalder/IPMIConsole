@@ -90,7 +90,8 @@ func (b *bridge) registerIPMIHandlers(mux *http.ServeMux) {
 	mux.Handle("/api/power", b.gate(http.HandlerFunc(b.handlePower)))
 	mux.Handle("/api/power/boot", b.gate(http.HandlerFunc(b.handlePowerBoot)))
 	mux.Handle("/api/system", b.gate(http.HandlerFunc(b.handleSystem)))
-	mux.Handle("/api/users", b.gate(http.HandlerFunc(b.handleUsers)))
+	// /api/users (BMC user management) is intentionally not exposed: the
+	// Users tab was removed from the console UI. handleUsers is kept for reference.
 	mux.Handle("/api/network", b.gate(http.HandlerFunc(b.handleNetwork)))
 }
 

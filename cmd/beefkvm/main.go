@@ -666,8 +666,109 @@ func (b *bridge) readVideoLoop(conn net.Conn) {
 		if nFrames <= 20 || nFrames%200 == 0 {
 			log.Printf("← video frame #%d id=%d len=%d", nFrames, f.ID, len(f.Payload))
 		}
-		b.handleVideoFrame(f)
+		if !b.handleServerMessage(f) {
+			b.handleVideoFrame(f)
+		}
 		ack()
+	}
+}
+
+// AVPT server→client message IDs, named from the display strings in the
+// Avocent Java client (com.avocent.kvm.b.a.*, ZKM-decrypted).
+const (
+	avptVideoConnectStatus = 132   // ac "Video Connect Status"
+	avptVideoStopped       = 133   // w  "VideoStopped" (also 34309)
+	avptFontTable          = 137   // mb "Font Table" (also 34313)
+	avptInputResolution    = 33280 // nb "Input Resolution Response" (also 33286)
+	avptDisplayResolution  = 33281 // lb "Display Resolution Response"
+	avptVideoSetupData     = 33282 // bc "VideoSetupData"
+	avptScreenRefresh      = 769   // o  "ScreenRefresh" (client→server, 8 zero bytes)
+)
+
+var (
+	seenMsgMu sync.Mutex
+	seenMsg   = map[uint16]bool{}
+)
+
+// handleServerMessage processes the non-tile messages the BMC sends on either
+// socket. It returns true when f was consumed and must not reach the tile
+// decoder. Upstream beefkvm dropped all of these, which left the canvas at the
+// connect-time size (1024x768) after the host switched modes — e.g. a BIOS at
+// 800x600 drawn into the corner of a stale 1024x768 picture — and fed IDs 132,
+// 133 and 137 (status, video-stopped, font table) to the pixel decoder, which
+// painted garbage stripes.
+func (b *bridge) handleServerMessage(f apcp.AVPTFrame) bool {
+	id := f.ID
+	if id >= 0x8000 && id < 0x8600 || id == 132 || id == 133 || id == 137 || id == 34309 || id == 34313 {
+		seenMsgMu.Lock()
+		first := !seenMsg[id]
+		seenMsg[id] = true
+		seenMsgMu.Unlock()
+		if first {
+			log.Printf("bridge: first server msg id=%d (0x%04x) len=%d payload=%x",
+				id, id, len(f.Payload), f.Payload[:min(24, len(f.Payload))])
+		}
+	}
+	switch id {
+	case avptInputResolution, 33286, avptDisplayResolution:
+		if len(f.Payload) >= 4 {
+			w := int(binary.BigEndian.Uint16(f.Payload[0:2]))
+			h := int(binary.BigEndian.Uint16(f.Payload[2:4]))
+			log.Printf("bridge: BMC reports screen resolution %dx%d (msg %d)", w, h, id)
+			b.resizeScreen(w, h)
+		}
+		return true
+	case avptVideoStopped, 34309:
+		// The host's video went away (mode switch in progress, or no signal).
+		// Blank the picture so stale pixels don't linger.
+		log.Printf("bridge: BMC reports video stopped (payload %x)", f.Payload[:min(8, len(f.Payload))])
+		b.fbMu.Lock()
+		for i := range b.fb.Pixels {
+			b.fb.Pixels[i] = 0xFF000000
+		}
+		b.fb.Dirty = true
+		b.avoAgg = nil
+		b.fbMu.Unlock()
+		return true
+	case avptVideoConnectStatus, avptFontTable, 34313, avptVideoSetupData:
+		// Not pixel data. (Font tables matter only for text-mode rendering
+		// paths this BMC doesn't use; the DCT stream carries text as pixels.)
+		return true
+	}
+	return id >= 0x8000 && id < 0x8600 // other responses: never tile data
+}
+
+// resizeScreen switches the framebuffer to the host's new resolution,
+// clearing it, and asks the BMC for a full repaint.
+func (b *bridge) resizeScreen(w, h int) {
+	if w < 320 || h < 200 || w > 4096 || h > 4096 {
+		log.Printf("bridge: ignoring implausible resolution %dx%d", w, h)
+		return
+	}
+	b.fbMu.Lock()
+	changed := w != b.fb.W || h != b.fb.H
+	if changed {
+		b.fb.Resize(w, h) // fresh black buffer, Dirty=true → browser canvas resizes
+		b.avoAgg = nil
+	}
+	b.fbMu.Unlock()
+	if changed {
+		log.Printf("bridge: framebuffer resized to %dx%d", w, h)
+		b.requestScreenRefresh()
+	}
+}
+
+// requestScreenRefresh sends ScreenRefresh (769), as the Java client does on a
+// resolution change, so the BMC repaints every tile at the new size.
+func (b *bridge) requestScreenRefresh() {
+	if b.sess == nil || b.sess.Conn == nil {
+		return
+	}
+	b.writeMu.Lock()
+	_, err := b.sess.Conn.Write(apcp.AVPTFrame{ID: avptScreenRefresh, Payload: make([]byte, 8)}.Encode())
+	b.writeMu.Unlock()
+	if err != nil {
+		log.Printf("bridge: screen refresh request: %v", err)
 	}
 }
 
@@ -680,7 +781,9 @@ func (b *bridge) readControlLoop(conn net.Conn) {
 			log.Printf("bridge: PRIMARY control socket closed: %v", err)
 			return
 		}
-		_ = f
+		// Resolution changes and other status messages may arrive here when
+		// video runs on a companion socket.
+		b.handleServerMessage(f)
 	}
 }
 

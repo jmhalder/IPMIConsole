@@ -62,7 +62,6 @@ type profile struct {
 	User     string `json:"user"`
 	IPMIMode string `json:"ipmiMode"` // "same" (default), "separate", "off"
 	IPMIUser string `json:"ipmiUser,omitempty"`
-	Res      string `json:"res,omitempty"`
 	Pin      string `json:"pin,omitempty"`
 	PinInfo  string `json:"pinInfo,omitempty"` // subject / expiry seen when trusted
 }
@@ -82,9 +81,6 @@ func (p *profile) normalize() {
 	case "same", "separate", "off":
 	default:
 		p.IPMIMode = "same"
-	}
-	if !regexp.MustCompile(`^\d{3,4}x\d{3,4}$`).MatchString(p.Res) {
-		p.Res = "1024x768"
 	}
 }
 
@@ -173,7 +169,6 @@ func runLauncher() {
 	mux.Handle("/api/connect", l.guard(true, http.HandlerFunc(l.handleConnect)))
 	mux.Handle("/api/session/open", l.guard(true, http.HandlerFunc(l.handleSessionOpen)))
 	mux.Handle("/api/session/stop", l.guard(true, http.HandlerFunc(l.handleSessionStop)))
-	mux.Handle("/api/import-jnlp", l.guard(true, http.HandlerFunc(l.handleImportJNLP)))
 	mux.Handle("/api/quit", l.guard(true, http.HandlerFunc(l.handleQuit)))
 
 	go l.exitWhenAbandoned()
@@ -688,7 +683,7 @@ func (l *launcher) startSession(p profile, pass, ipmiUser, ipmiPass string) (*se
 		"--host", p.Host,
 		"--port", strconv.Itoa(p.Port),
 		"--listen", listen,
-		"--res", p.Res,
+		"--res", "1024x768", // what the Avocent Java client always requests; the real screen size comes from the BMC
 		"--ipmi-user=" + ipmiUser, // explicit empty disables IPMI features
 	}
 	cmd := exec.Command(l.exe, args...)
@@ -872,57 +867,6 @@ func lastFatal(path string, waitErr error) string {
 		return "console process exited: " + waitErr.Error()
 	}
 	return "console process exited"
-}
-
-// ---- JNLP import ----
-
-var jnlpArg = regexp.MustCompile(`(?s)<argument>\s*(.*?)\s*</argument>`)
-
-func (l *launcher) handleImportJNLP(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Text string }
-	if !decodeBody(w, r, &req) {
-		return
-	}
-	res := parseJNLP(req.Text)
-	if res["host"] == "" {
-		jsonError(w, http.StatusBadRequest, "other", "No ip= argument found — is this an Avocent kvm.jnlp or virtualmedia.jnlp?")
-		return
-	}
-	writeJSON(w, res)
-}
-
-func parseJNLP(text string) map[string]string {
-	out := map[string]string{"host": "", "port": "2068", "user": "", "password": "", "name": ""}
-	for _, m := range jnlpArg.FindAllStringSubmatch(text, -1) {
-		k, v, ok := strings.Cut(m[1], "=")
-		if !ok {
-			continue
-		}
-		v = htmlUnescape(v)
-		switch strings.ToLower(k) {
-		case "ip":
-			out["host"] = v
-		case "kmport", "port":
-			if _, err := strconv.Atoi(v); err == nil {
-				out["port"] = v
-			}
-		case "user":
-			out["user"] = v
-		case "passwd", "password":
-			out["password"] = v
-		case "title":
-			out["name"] = strings.TrimSpace(strings.TrimLeft(v, "- "))
-		}
-	}
-	if out["name"] == "" {
-		out["name"] = out["host"]
-	}
-	return out
-}
-
-func htmlUnescape(s string) string {
-	r := strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", `"`, "&apos;", "'", "&#39;", "'")
-	return r.Replace(s)
 }
 
 // ---- helpers ----

@@ -34,7 +34,6 @@
   @keyframes pulse { from { opacity: .35 } to { opacity: 1 } }
   .item .act { display: flex; gap: 4px; }
   .empty { color: var(--muted); padding: 18px 14px; font-size: 12px; }
-  .side-foot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 8px; }
   #content { overflow: auto; padding: 22px 28px; }
   .card { max-width: 640px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 20px 22px; }
   .card h3 { margin: 0 0 16px; font-size: 16px; font-weight: 600; }
@@ -89,7 +88,6 @@
   dialog.warn .dh { color: #f2a0a0; }
   #logbox { width: min(900px, 94vw); }
   #logtext { font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 11.5px; white-space: pre-wrap; background: #0c0c0c; border: 1px solid var(--line); border-radius: 4px; padding: 10px; max-height: 60vh; overflow: auto; margin: 0; }
-  .drop { outline: 2px dashed var(--accent); outline-offset: -8px; }
   kbd { background: #2a2a2a; border: 1px solid #444; border-radius: 3px; padding: 0 4px; font-size: 11px; }
 </style>
 </head>
@@ -105,10 +103,6 @@
   <aside>
     <div class="side-head"><h2>Connections</h2><button id="btn-new" class="small">+ New</button></div>
     <div id="list"></div>
-    <div class="side-foot">
-      <button id="btn-import" class="small" style="flex:1">Import .jnlp file…</button>
-      <input id="file-jnlp" type="file" accept=".jnlp,application/x-java-jnlp-file" hidden>
-    </div>
   </aside>
   <div id="content">
     <div class="card">
@@ -139,14 +133,6 @@
             <label><span>IPMI password</span><input id="f-ipmipass" type="password" autocomplete="new-password"></label>
           </div>
         </fieldset>
-
-        <div class="row" style="grid-template-columns: 1fr 1fr">
-          <label><span>Initial video resolution</span>
-            <select id="f-res">
-              <option>1024x768</option><option>800x600</option><option>1280x1024</option><option>1280x800</option><option>1600x1200</option><option>1920x1080</option>
-            </select>
-          </label>
-        </div>
 
         <div class="cert" id="cert"></div>
 
@@ -192,7 +178,6 @@ const $ = id => document.getElementById(id);
 const H = { 'Content-Type': 'application/json', 'X-IPMIConsole': '1' };
 let state = { profiles: [], sessions: [], credStore: false };
 let selId = null;           // selected profile id, null = new
-let importedPass = false;   // password field was filled from a .jnlp
 let busy = false;
 
 async function api(path, body) {
@@ -234,7 +219,7 @@ async function refresh() {
 function renderList() {
   const list = $('list');
   if (!state.profiles.length) {
-    list.innerHTML = '<div class="empty">No saved connections yet. Fill in the form, or import one of your old <b>.jnlp</b> files (you can also drag it onto this window).</div>';
+    list.innerHTML = '<div class="empty">No saved connections yet. Fill in the form to add one.</div>';
     return;
   }
   list.innerHTML = state.profiles.map(p => {
@@ -316,7 +301,7 @@ function updateConnectButton() {
 }
 
 function select(id) {
-  selId = id; importedPass = false;
+  selId = id;
   const p = id ? profile(id) : null;
   $('form-title').textContent = p ? p.name : 'New connection';
   $('f-name').value = p ? p.name : '';
@@ -328,7 +313,6 @@ function select(id) {
   $('f-remember').checked = p ? !!p.savedPass : false;
   $('f-ipmi').value = p ? p.ipmiMode : 'same';
   $('f-ipmiuser').value = p ? (p.ipmiUser || '') : '';
-  $('f-res').value = p && p.res ? p.res : '1024x768';
   $('btn-delete').hidden = !p;
   $('f-name').dataset.touched = p ? '1' : '';
   syncIpmi(); clearMsg(); renderList(); renderCert(); renderRemember(); updateConnectButton();
@@ -347,7 +331,6 @@ function formProfile() {
     user: $('f-user').value.trim(),
     ipmiMode: $('f-ipmi').value,
     ipmiUser: $('f-ipmiuser').value.trim(),
-    res: $('f-res').value,
   };
 }
 
@@ -395,9 +378,6 @@ async function doConnect() {
   const r = await api('/api/connect', { id: selId, password: $('f-pass').value, ipmiPassword: $('f-ipmipass').value });
   if (r.warning) showMsg(r.warning + (r.url ? '\n\nOpen this address in a browser: ' + r.url : ''), 'info');
   else showMsg('Connected — the console opened in its own window.', 'ok');
-  if (importedPass && !$('f-remember').checked) {
-    showMsg('Connected. This password came from the .jnlp file — tick “Remember password” and Save if you want it kept, then delete the old .jnlp, which stores it in plain text.', 'info');
-  }
 }
 
 async function handleConnectError(e) {
@@ -460,20 +440,6 @@ async function showLog(id) {
   $('logbox').showModal();
 }
 
-async function importJNLP(text, filename) {
-  try {
-    const j = await api('/api/import-jnlp', { text });
-    select(null);
-    $('f-name').value = j.name || j.host;
-    $('f-host').value = j.host;
-    $('f-port').value = j.port || 2068;
-    $('f-user').value = j.user || 'admin';
-    if (j.password) { $('f-pass').value = j.password; importedPass = true; }
-    $('form-title').textContent = 'New connection (from ' + (filename || '.jnlp') + ')';
-    showMsg('Imported ' + j.host + (j.password ? ' including its saved password' : '') + '. Review the details, then Save or Connect.' +
-      (j.password ? '\nThe .jnlp file stores that password in plain text, so delete it once this connection works.' : ''), 'info');
-  } catch (e) { showMsg(e.message); }
-}
 
 $('btn-new').onclick = () => select(null);
 $('btn-save').onclick = async () => { clearMsg(); try { await save(false); } catch (e) { showMsg(e.message); } };
@@ -483,8 +449,6 @@ $('btn-delete').onclick = async () => {
   if (!confirm('Delete the connection “' + p.name + '”' + (p.savedPass ? ' and its saved password' : '') + '?')) return;
   await api('/api/profile/delete', { id: p.id }); selId = null; await refresh(); select(null);
 };
-$('btn-import').onclick = () => $('file-jnlp').click();
-$('file-jnlp').onchange = async e => { const f = e.target.files[0]; if (f) importJNLP(await f.text(), f.name); e.target.value = ''; };
 $('btn-logs').onclick = () => showLog('manager');
 $('btn-quit').onclick = async () => {
   const live = state.sessions.filter(s => s.state === 'running').length;
@@ -497,14 +461,6 @@ $('btn-quit').onclick = async () => {
 $('f-host').addEventListener('input', () => { if (!selId && !$('f-name').dataset.touched) $('f-name').value = $('f-host').value.split('.')[0]; });
 $('f-name').addEventListener('input', () => { $('f-name').dataset.touched = '1'; });
 
-// Drag a .jnlp onto the window to import it.
-document.addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drop'); });
-document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drop'); });
-document.addEventListener('drop', async e => {
-  e.preventDefault(); document.body.classList.remove('drop');
-  const f = e.dataTransfer.files[0];
-  if (f) importJNLP(await f.text(), f.name);
-});
 
 // Heartbeat: the manager exits on its own once this window is closed and no
 // consoles remain open.
