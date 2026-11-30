@@ -17,6 +17,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/zheng1/beefkvm/internal/apcp"
 )
@@ -38,6 +39,10 @@ type Media struct {
 	bytesRead    atomic.Uint64
 	bytesWritten atomic.Uint64
 }
+
+// msgReleaseMapping is the server→client "release mapping" type the Avocent
+// Java client handles (0x8240, ApplianceSession.responseReleaseMapping).
+const msgReleaseMapping uint16 = 0x8240
 
 // OpenCD opens path as a CD-ROM image (block size 2048, read-only).
 func OpenCD(path string) (*Media, error) {
@@ -229,23 +234,93 @@ type Session struct {
 	}
 
 	log *log.Logger
+
+	// diskID is the BMC virtual-drive slot this image is attached to. The
+	// BMC lists its slots in VDISK_INFO; the Avocent Java client asks for
+	// that list (GET_VDISK_INFO, disk 0xFFFF) before attaching anything.
+	diskID    uint16
+	slots     []Slot
+	requested sync.Once
+	reads     int
+}
+
+// Slot is one virtual-drive slot as reported in VDISK_INFO (4 bytes each:
+// two bytes, then a big-endian short; exact semantics unconfirmed, logged
+// for diagnosis).
+type Slot struct {
+	A, B byte
+	C    uint16
+}
+
+// DiskID reports the slot the image was attached to.
+func (s *Session) DiskID() uint16 { return s.diskID }
+
+// parseSlots decodes a VDISK_INFO payload: [0..1] disk id, [2..3] count,
+// then count × {byte, byte, uint16} (com.avocent.vm.ib in the Java client).
+func parseSlots(p []byte) []Slot {
+	if len(p) < 4 {
+		return nil
+	}
+	n := int(binary.BigEndian.Uint16(p[2:4]))
+	var out []Slot
+	for i := 0; i < n && 4+4*i+4 <= len(p); i++ {
+		o := 4 + 4*i
+		out = append(out, Slot{A: p[o], B: p[o+1], C: binary.BigEndian.Uint16(p[o+2 : o+4])})
+	}
+	return out
+}
+
+// chooseSlot picks the slot for this media: the first slot advertising the
+// media's device type (CD-ROM 0x05, disk 0x06, floppy 0x00) in either type
+// byte, else slot 0 — upstream's fixed choice.
+func chooseSlot(slots []Slot, deviceType byte, isCD bool) uint16 {
+	if isCD {
+		for i, sl := range slots {
+			if sl.A == 0x05 || sl.B == 0x05 {
+				return uint16(i)
+			}
+		}
+	}
+	return 0
+}
+
+// deviceStatusText names DEVICE_STATUS codes as the Java client's messages
+// (com.avocent.vm.a).
+func deviceStatusText(code int32) string {
+	switch code {
+	case 0:
+		return "OK"
+	case 2:
+		return "read failed"
+	case 4:
+		return "mapping failed: USB not connected"
+	case 5:
+		return "mapping failed: drive already attached"
+	case 6:
+		return "read failed: unknown drive"
+	case 8:
+		return "mapping failed"
+	case -1:
+		return "unknown device error"
+	}
+	return fmt.Sprintf("status %d", code)
 }
 
 // Run enters the request/response loop until the BMC closes the
 // connection or ctx is cancelled. Should be started after apcp.Session
 // login succeeds and heartbeat is running.
 func (s *Session) Run() error {
-	// Announce our virtual disk to the BMC.
+	// Announce our virtual disk. Like the Java client, first ask the BMC
+	// for its drive slots; attach once the list arrives (handle →
+	// MsgVdiskInfo), or to slot 0 after 3 s if this firmware doesn't answer.
 	if s.Media != nil {
-		if s.Media.isCD {
-			if err := s.sendVdiskRequestCD(0, 1); err != nil {
-				return err
-			}
-		} else {
-			if err := s.sendVdiskRequestUSB(0); err != nil {
-				return err
-			}
+		if err := s.send(apcp.MsgGetVdiskInfo, []byte{0xFF, 0xFF}); err != nil {
+			return err
 		}
+		go func() {
+			time.Sleep(3 * time.Second)
+			s.requestOnce(nil)
+		}()
 	}
 	// Announce smart-card reader if present.
 	if s.VCard != nil {
@@ -270,8 +345,13 @@ func (s *Session) handle(f apcp.Frame) error {
 	switch f.Type {
 	case apcp.MsgVdiskInfo: // 0x8200: BMC asking about our vdisk
 		return s.respondVdiskInfo(f)
-	case apcp.MsgDeviceStatus: // 0x8410
-		s.debug("← DEVICE_STATUS len=%d", len(f.Payload))
+	case apcp.MsgDeviceStatus: // 0x8410: BMC reports the drive's state / errors
+		if len(f.Payload) >= 6 {
+			code := int32(binary.BigEndian.Uint32(f.Payload[2:6]))
+			s.debug("← DEVICE_STATUS disk=%d %s", binary.BigEndian.Uint16(f.Payload[0:2]), deviceStatusText(code))
+		} else {
+			s.debug("← DEVICE_STATUS payload=%x", f.Payload)
+		}
 		return nil
 	case apcp.MsgVdiskRead: // 0x8300: BMC wants sectors
 		return s.respondVdiskRead(f)
@@ -284,9 +364,9 @@ func (s *Session) handle(f apcp.Frame) error {
 	case apcp.MsgDisconnect: // 0x8110
 		s.debug("← DISCONNECT reason=%d", f.Payload[0])
 		return io.EOF
-	case apcp.MsgVdiskRequestRelease: // 0x8140
-		s.debug("← VDISK_REQUEST_RELEASE")
-		return s.sendVdiskRelease(0)
+	case apcp.MsgVdiskRequestRelease, msgReleaseMapping: // 0x8140 (upstream) / 0x8240 (Java client)
+		s.debug("← release request 0x%04x payload=%x", f.Type, f.Payload)
+		return s.sendVdiskRelease(s.diskID)
 	case apcp.MsgDeviceConfigurationOption: // 0x8430
 		s.debug("← DEVICE_CONFIG_OPTION len=%d", len(f.Payload))
 		return nil
@@ -296,13 +376,42 @@ func (s *Session) handle(f apcp.Frame) error {
 	return nil
 }
 
-// respondVdiskInfo replies to a BMC VDISK_INFO request with our disk's
-// metadata.
+// respondVdiskInfo handles VDISK_INFO: the BMC's list of virtual-drive
+// slots (in reply to GET_VDISK_INFO, or spontaneously). The first one picks
+// the slot and attaches the image; later ones re-announce it, as upstream did.
 func (s *Session) respondVdiskInfo(f apcp.Frame) error {
+	slots := parseSlots(f.Payload)
+	s.debug("← VDISK_INFO payload=%x slots=%+v", f.Payload[:min(len(f.Payload), 40)], slots)
 	if s.Media == nil {
 		return nil
 	}
-	return s.sendVdiskRequest(0)
+	first := false
+	s.requested.Do(func() {
+		first = true
+		s.slots = slots
+		s.diskID = chooseSlot(slots, s.Media.deviceType, s.Media.isCD)
+		s.debug("attaching %s image to slot %d", s.Media.Type(), s.diskID)
+		if err := s.sendVdiskRequest(s.diskID); err != nil {
+			s.debug("VDISK_REQUEST: %v", err)
+		}
+	})
+	if first {
+		return nil
+	}
+	return s.sendVdiskRequest(s.diskID)
+}
+
+// requestOnce attaches to slot 0 if no VDISK_INFO arrived in time.
+func (s *Session) requestOnce(_ []Slot) {
+	s.requested.Do(func() {
+		if s.Media == nil {
+			return
+		}
+		s.debug("no VDISK_INFO from BMC — attaching %s image to slot 0", s.Media.Type())
+		if err := s.sendVdiskRequest(0); err != nil {
+			s.debug("VDISK_REQUEST: %v", err)
+		}
+	})
 }
 
 // respondVdiskRead honours a BMC request for a range of sectors. Layout
@@ -320,7 +429,13 @@ func (s *Session) respondVdiskRead(f apcp.Frame) error {
 	startBlk := int(binary.BigEndian.Uint32(f.Payload[2:6]))
 	nBlks := int(binary.BigEndian.Uint32(f.Payload[6:10]))
 	blkFactor := int(binary.BigEndian.Uint32(f.Payload[10:14]))
-	s.debug("← VDISK_READ id=%d start=%d n=%d bf=%d", diskID, startBlk, nBlks, blkFactor)
+	s.reads++
+	if s.reads <= 40 || s.reads%2000 == 0 {
+		s.debug("← VDISK_READ #%d id=%d start=%d n=%d bf=%d", s.reads, diskID, startBlk, nBlks, blkFactor)
+	}
+	if blkFactor <= 0 {
+		blkFactor = nBlks
+	}
 
 	if s.Media == nil {
 		return s.sendClientStatus(diskID, 2) // error
@@ -439,7 +554,7 @@ func (s *Session) Detach(diskID uint16) error {
 	if s.Media == nil {
 		return nil
 	}
-	sendErr := s.sendVdiskRelease(diskID)
+	sendErr := s.sendVdiskRelease(s.diskID)
 	closeErr := s.Media.Close()
 	s.Media = nil
 	if sendErr != nil {

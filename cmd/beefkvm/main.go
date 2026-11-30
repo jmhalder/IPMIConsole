@@ -770,7 +770,8 @@ var (
 // painted garbage stripes.
 func (b *bridge) handleServerMessage(f apcp.AVPTFrame) bool {
 	id := f.ID
-	if id >= 0x8000 && id < 0x8600 || id == 132 || id == 133 || id == 137 || id == 34309 || id == 34313 {
+	if id >= 0x8000 && id < 0x8600 || id == 132 || id == 133 || id == 135 || id == 137 || id == 139 ||
+		id == 34309 || id == 34311 || id == 34313 || id == 34315 {
 		seenMsgMu.Lock()
 		first := !seenMsg[id]
 		seenMsg[id] = true
@@ -800,6 +801,11 @@ func (b *bridge) handleServerMessage(f apcp.AVPTFrame) bool {
 		b.fb.Dirty = true
 		b.avoAgg = nil
 		b.fbMu.Unlock()
+		return true
+	case 135, 34311, 139, 34315:
+		// Text Mode Video (xb) and RLE Video (vb) per the Java client's
+		// dispatch table. Not implemented yet; upstream decoded them as
+		// 15-bit pixel tiles, which painted garbage. Logged once above.
 		return true
 	case avptVideoConnectStatus, avptFontTable, 34313, avptVideoSetupData:
 		// Not pixel data. (Font tables matter only for text-mode rendering
@@ -923,13 +929,13 @@ func (b *bridge) handleVideoFrame(f apcp.AVPTFrame) {
 		startFrag := (f.Payload[8] & 1) != 0
 		if startFrag {
 			if len(b.avoAgg) > 0 {
-				b.decAvo.DecodePacket(b.fb, b.avoAgg)
+				b.decodeAvocent(b.avoAgg)
 			}
 			b.avoAgg = append(b.avoAgg[:0], f.Payload...)
 		} else {
 			if len(b.avoAgg) == 0 {
 				// orphan continuation without a prior start — decode alone
-				b.decAvo.DecodePacket(b.fb, f.Payload)
+				b.decodeAvocent(f.Payload)
 				return
 			}
 			b.avoAgg = append(b.avoAgg, f.Payload[12:]...)
@@ -957,6 +963,27 @@ func (b *bridge) handleVideoFrame(f apcp.AVPTFrame) {
 	if _, err := dec.Decode(b.fb, data); err != nil {
 		log.Printf("bridge: decode err on id=0x%04x: %v", f.ID, err)
 	}
+}
+
+// decodeAvocent decodes one (aggregated) ASPEED video packet, first
+// switching the framebuffer to the screen size the packet declares.
+//
+// Bytes 4..5 / 6..7 of the packet header are the *screen* height and width,
+// not the tile size: the Avocent Java client (com.avocent.kvm.b.t →
+// com.avocent.kvm.a.a.a.a) passes them as the frame dimensions and resizes
+// its decoder and image buffer whenever they change. BIOS and boot screens
+// use odd modes (720x400 text, 640x480, 800x600…); without this the picture
+// was drawn into the corner of a stale 1024x768 canvas. Caller holds fbMu.
+func (b *bridge) decodeAvocent(pkt []byte) {
+	if len(pkt) >= 12 {
+		h := int(binary.BigEndian.Uint16(pkt[4:6]))
+		w := int(binary.BigEndian.Uint16(pkt[6:8]))
+		if (w != b.fb.W || h != b.fb.H) && w >= 160 && h >= 100 && w <= 4096 && h <= 4096 {
+			log.Printf("bridge: screen mode %dx%d (was %dx%d)", w, h, b.fb.W, b.fb.H)
+			b.fb.Resize(w, h) // fresh black buffer; Dirty → UI resizes
+		}
+	}
+	b.decAvo.DecodePacket(b.fb, pkt)
 }
 
 // handleCursorShape parses frame 136 (hardware cursor bitmap) and broadcasts

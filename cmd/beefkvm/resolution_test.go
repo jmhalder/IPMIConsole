@@ -70,3 +70,40 @@ func TestVideoStoppedBlanksScreen(t *testing.T) {
 		t.Error("VideoStopped should blank the framebuffer and mark it dirty")
 	}
 }
+
+func TestAvocentHeaderDeclaresScreenSize(t *testing.T) {
+	b := newTestBridge(1024, 768)
+	b.decAvo = video.NewAvocentDecoder()
+	for i := range b.fb.Pixels {
+		b.fb.Pixels[i] = 0xFF00A000 // stale green from the previous mode
+	}
+	// ASPEED packet header: subtype, packed origin, height=600, width=800, flags…, no body.
+	pkt := []byte{5, 0, 0, 0, 0x02, 0x58, 0x03, 0x20, 1, 0, 0, 0}
+	b.decodeAvocent(pkt)
+	if b.fb.W != 800 || b.fb.H != 600 {
+		t.Fatalf("framebuffer %dx%d, want 800x600 from the packet header", b.fb.W, b.fb.H)
+	}
+	if b.fb.Pixels[0] != 0xFF000000 {
+		t.Error("stale pixels survived the mode change")
+	}
+	// Same size again: no reallocation.
+	b.fb.Pixels[0] = 0xFFFFFFFF
+	b.decodeAvocent(pkt)
+	if b.fb.Pixels[0] != 0xFFFFFFFF {
+		t.Error("framebuffer was cleared although the size didn't change")
+	}
+	// 720x400 text-mode-sized graphics.
+	b.decodeAvocent([]byte{5, 0, 0, 0, 0x01, 0x90, 0x02, 0xD0, 1, 0, 0, 0})
+	if b.fb.W != 720 || b.fb.H != 400 {
+		t.Errorf("got %dx%d, want 720x400", b.fb.W, b.fb.H)
+	}
+}
+
+func TestTextAndRLEVideoNotDecodedAsPixels(t *testing.T) {
+	b := newTestBridge(640, 480)
+	for _, id := range []uint16{135, 139, 34311, 34315} {
+		if !b.handleServerMessage(apcp.AVPTFrame{ID: id, Payload: make([]byte, 20)}) {
+			t.Errorf("id %d reached the pixel decoder", id)
+		}
+	}
+}
