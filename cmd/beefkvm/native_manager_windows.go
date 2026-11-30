@@ -63,7 +63,7 @@ type ctlSpec struct {
 // Layout at 96 DPI; scaled for the monitor.
 var managerLayout = []ctlSpec{
 	{1100, "STATIC", "Saved connections", ssLeft, 0, 12, 10, 220, 18, true},
-	{idList, "LISTBOX", "", wsTabStop | wsVScroll | lbsNotify | lbsNoIntegralHeight, wsExClientEdge, 12, 32, 220, 330, false},
+	{idList, "LISTBOX", "", wsTabStop | wsVScroll | lbsNotify | lbsNoIntegralHeight | lbsOwnerDrawFixed | lbsHasStrings, wsExClientEdge, 12, 32, 220, 330, false},
 	{idNew, "BUTTON", "&New", wsTabStop | bsPushButton, 0, 12, 370, 106, 28, false},
 	{idDelete, "BUTTON", "&Delete", wsTabStop | bsPushButton, 0, 126, 370, 106, 28, false},
 	{idLogs, "BUTTON", "Open &logs folder", wsTabStop | bsPushButton, 0, 12, 404, 220, 26, false},
@@ -216,6 +216,58 @@ func (m *nativeManager) makeFonts() {
 	m.fontBold = newFont(9, m.dpi, fwSemiBold)
 }
 
+// listItemHeight is the row height of the owner-drawn "Saved connections"
+// list for the current DPI.
+func (m *nativeManager) listItemHeight() int32 {
+	if m == nil || m.dpi == 0 {
+		return 20
+	}
+	return m.sc(20)
+}
+
+// drawListItem paints one row of the saved-connections list. The list is
+// owner-drawn because the dark Explorer theme paints selected rows near-white
+// while WM_CTLCOLORLISTBOX keeps the text light, which made the selection
+// unreadable.
+func (m *nativeManager) drawListItem(di *drawItemStruct) {
+	r := di.RcItem
+	dark := m.pal != nil && m.pal.dark
+	selected := di.ItemState&odsSelected != 0
+	var bgRGB, fg uintptr
+	switch {
+	case selected && dark:
+		bgRGB, fg = rgb(0, 95, 184), rgb(255, 255, 255)
+	case selected:
+		bgRGB, _, _ = procGetSysColor.Call(colorHighlight)
+		fg, _, _ = procGetSysColor.Call(colorHighlightText)
+	case dark:
+		bgRGB, fg = m.pal.panelRGB, m.pal.text
+	default:
+		bgRGB, _, _ = procGetSysColor.Call(colorWindow)
+		fg, _, _ = procGetSysColor.Call(colorWindowText)
+	}
+	br, _, _ := procCreateSolidBrush.Call(bgRGB)
+	procFillRect.Call(di.HDC, uintptr(unsafe.Pointer(&r)), br)
+	procDeleteObject.Call(br)
+	if int32(di.ItemID) < 0 { // empty list: only the background
+		return
+	}
+	n, _, _ := procSendMessageW.Call(di.HwndItem, lbGetTextLen, uintptr(di.ItemID), 0)
+	if int(int32(n)) <= 0 {
+		return
+	}
+	buf := make([]uint16, n+1)
+	procSendMessageW.Call(di.HwndItem, lbGetText, uintptr(di.ItemID), uintptr(unsafe.Pointer(&buf[0])))
+	old, _, _ := procSelectObject.Call(di.HDC, m.font)
+	procSetBkMode.Call(di.HDC, transparent)
+	procSetTextColor.Call(di.HDC, fg)
+	r.Left += m.sc(6)
+	r.Right -= m.sc(4)
+	procDrawTextW.Call(di.HDC, uintptr(unsafe.Pointer(&buf[0])), ^uintptr(0), uintptr(unsafe.Pointer(&r)),
+		dtSingleLine|dtVCenter|dtNoPrefix|dtEndEllipsis)
+	procSelectObject.Call(di.HDC, old)
+}
+
 func (m *nativeManager) sc(v int32) int32 { return v * int32(m.dpi) / 96 }
 
 func (m *nativeManager) createControls() {
@@ -236,6 +288,7 @@ func (m *nativeManager) layout(resizeWindow bool) {
 		}
 		sendMsg(m.ctl[s.id], wmSetFont, f, 1)
 	}
+	sendMsg(m.ctl[idList], lbSetItemHeight, 0, uintptr(m.listItemHeight()))
 	if resizeWindow {
 		r := rect{0, 0, m.sc(managerClientW), m.sc(managerClientH)}
 		procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&r)), wsOverlapped|wsCaption|wsSysMenu|wsMinimizeBox, 0, wsExControlParent)
@@ -270,6 +323,16 @@ func managerWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	case wmCtlColorEdit, wmCtlColorListBox, wmCtlColorBtn, wmCtlColorStatic:
 		if br := m.pal.ctlColor(uint32(msg), wParam); br != 0 {
 			return br
+		}
+	case wmMeasureItem:
+		if mi := ptrFromLParam[measureItemStruct](lParam); mi != nil && mi.CtlID == idList {
+			mi.ItemHeight = uint32(m.listItemHeight())
+			return 1
+		}
+	case wmDrawItem:
+		if di := ptrFromLParam[drawItemStruct](lParam); di != nil && di.CtlID == idList {
+			m.drawListItem(di)
+			return 1
 		}
 	case wmEraseBkgnd:
 		if m.pal != nil {

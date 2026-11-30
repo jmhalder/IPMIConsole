@@ -34,6 +34,9 @@ var (
 	procSendMessageW                  = modUser32.NewProc("SendMessageW")
 	procLoadCursorW                   = modUser32.NewProc("LoadCursorW")
 	procLoadIconW                     = modUser32.NewProc("LoadIconW")
+	procLoadImageW                    = modUser32.NewProc("LoadImageW")
+	procGetSystemMetrics              = modUser32.NewProc("GetSystemMetrics")
+	procGetSysColor                   = modUser32.NewProc("GetSysColor")
 	procBeginPaint                    = modUser32.NewProc("BeginPaint")
 	procEndPaint                      = modUser32.NewProc("EndPaint")
 	procInvalidateRect                = modUser32.NewProc("InvalidateRect")
@@ -163,6 +166,12 @@ const (
 
 	idcArrow       = 32512
 	idiApplication = 32512
+	appIconID      = 1 // RT_GROUP_ICON resource ID in rsrc_windows_*.syso
+	imageIcon      = 1
+	smCxIcon       = 11
+	smCyIcon       = 12
+	smCxSmIcon     = 49
+	smCySmIcon     = 50
 
 	mfString    = 0x0000
 	mfPopup     = 0x0010
@@ -230,26 +239,31 @@ const (
 	esPassword          = 0x0020
 	lbsNotify           = 0x0001
 	lbsNoIntegralHeight = 0x0100
+	lbsOwnerDrawFixed   = 0x0010
+	lbsHasStrings       = 0x0040
 	cbsDropDownList     = 0x0003
 	ssLeft              = 0x0000
 	ssNoPrefix          = 0x0080
 	ssEndEllipsis       = 0x4000
 
-	bmGetCheck     = 0x00F0
-	bmSetCheck     = 0x00F1
-	lbAddString    = 0x0180
-	lbResetContent = 0x0184
-	lbSetCurSel    = 0x0186
-	lbGetCurSel    = 0x0188
-	cbAddString    = 0x0143
-	cbGetCurSel    = 0x0147
-	cbSetCurSel    = 0x014E
-	emSetCueBanner = 0x1501
-	bnClicked      = 0
-	lbnSelChange   = 1
-	lbnDblClk      = 2
-	cbnSelChange   = 1
-	lbErr          = ^uintptr(0)
+	bmGetCheck      = 0x00F0
+	bmSetCheck      = 0x00F1
+	lbAddString     = 0x0180
+	lbGetText       = 0x0189
+	lbGetTextLen    = 0x018A
+	lbSetItemHeight = 0x01A0
+	lbResetContent  = 0x0184
+	lbSetCurSel     = 0x0186
+	lbGetCurSel     = 0x0188
+	cbAddString     = 0x0143
+	cbGetCurSel     = 0x0147
+	cbSetCurSel     = 0x014E
+	emSetCueBanner  = 0x1501
+	bnClicked       = 0
+	lbnSelChange    = 1
+	lbnDblClk       = 2
+	cbnSelChange    = 1
+	lbErr           = ^uintptr(0)
 
 	defaultCharset   = 1
 	clearTypeQuality = 5
@@ -524,7 +538,7 @@ func messageLoop(dialogHwnd uintptr) {
 
 func registerClass(name string, proc uintptr, bg uintptr) {
 	cur, _, _ := procLoadCursorW.Call(0, idcArrow)
-	icon, _, _ := procLoadIconW.Call(0, idiApplication)
+	icon, small := appIcons()
 	wc := wndClassExW{
 		Style:         csHRedraw | csVRedraw,
 		LpfnWndProc:   proc,
@@ -533,10 +547,30 @@ func registerClass(name string, proc uintptr, bg uintptr) {
 		HCursor:       cur,
 		HbrBackground: bg,
 		LpszClassName: u16(name),
-		HIconSm:       icon,
+		HIconSm:       small,
 	}
 	wc.CbSize = uint32(unsafe.Sizeof(wc))
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+}
+
+// appIcons returns the large and small window icons: the embedded resource
+// icon (ID 1, see rsrc_windows_*.syso / tools/mksyso.py), or the stock
+// application icon if the resource is missing.
+func appIcons() (big, small uintptr) {
+	inst := moduleHandle()
+	cx, _, _ := procGetSystemMetrics.Call(smCxIcon)
+	cy, _, _ := procGetSystemMetrics.Call(smCyIcon)
+	sx, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	sy, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+	big, _, _ = procLoadImageW.Call(inst, appIconID, imageIcon, cx, cy, 0)
+	small, _, _ = procLoadImageW.Call(inst, appIconID, imageIcon, sx, sy, 0)
+	if big == 0 {
+		big, _, _ = procLoadIconW.Call(0, idiApplication)
+	}
+	if small == 0 {
+		small = big
+	}
+	return big, small
 }
 
 func createWindow(exStyle uintptr, class, title string, style uintptr, x, y, w, h int32, parent, id uintptr) uintptr {

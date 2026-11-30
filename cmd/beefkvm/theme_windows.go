@@ -71,6 +71,12 @@ const (
 	dtCenter           = 0x0001
 	dtHidePrefix       = 0x00100000
 	colorBtnFace       = 15
+	colorWindow        = 5
+	colorWindowText    = 8
+	colorHighlight     = 13
+	colorHighlightText = 14
+	wmMeasureItem      = 0x002C
+	wmDrawItem         = 0x002B
 	hkeyCurrentUser    = 0x80000001
 	rrfRtRegDword      = 0x00000010
 	dwmaUseDarkMode    = 20
@@ -327,6 +333,15 @@ type drawItemStruct struct {
 	HwndItem   uintptr
 	HDC        uintptr
 	RcItem     rect
+	ItemData   uintptr
+}
+
+type measureItemStruct struct {
+	CtlType    uint32
+	CtlID      uint32
+	ItemID     uint32
+	ItemWidth  uint32
+	ItemHeight uint32
 	ItemData   uintptr
 }
 
