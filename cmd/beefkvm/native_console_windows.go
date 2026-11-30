@@ -56,6 +56,9 @@ const (
 	idViewActual  = 401
 	idViewRefresh = 402
 	idViewLog     = 403
+	idThemeAuto   = 410
+	idThemeLight  = 411
+	idThemeDark   = 412
 )
 
 var bootDevices = []struct{ label, dev string }{
@@ -82,6 +85,7 @@ type nativeConsole struct {
 	font    uintptr
 	bgBrush uintptr
 	sbBrush uintptr
+	sbText  uintptr
 
 	// Where the image was last drawn (client coordinates) and its source size.
 	dx, dy, dw, dh int
@@ -101,6 +105,10 @@ type nativeConsole struct {
 	recent   []recentMedia
 	hook     uintptr
 	settings consoleSettings
+
+	themeMode string
+	pal       *palette
+	menuTheme uintptr
 }
 
 // consoleSettings persist per user (all connections) in the data folder.
@@ -137,6 +145,8 @@ func runNativeConsole(b *bridge) {
 	// All window work happens on this one locked OS thread.
 	runtime.LockOSThread()
 	initNativeUI(dataDir)
+	c.themeMode = loadThemeMode(dataDir)
+	applyAppTheme(isDark(c.themeMode)) // before menus exist, so popups match
 
 	c.bgBrush, _, _ = procCreateSolidBrush.Call(rgb(16, 16, 16))
 	c.sbBrush, _, _ = procCreateSolidBrush.Call(rgb(32, 32, 32))
@@ -156,6 +166,7 @@ func runNativeConsole(b *bridge) {
 	}
 	c.hwnd = hwnd
 	c.ui.hwnd, c.ui.msg = hwnd, msgUICall
+	c.applyTheme()
 	c.onDPI(windowDPI(hwnd))
 	c.resizeForScreen(fbW, fbH, wa)
 
@@ -172,6 +183,13 @@ func runNativeConsole(b *bridge) {
 
 	if c.hook != 0 {
 		procUnhookWindowsHookEx.Call(c.hook)
+	}
+	// Release a mounted image first, so the BMC doesn't keep the slot
+	// attached ("drive already attached" on the next connect).
+	if m := b.currentMount(); m != nil {
+		log.Printf("native console: releasing %s before exit", filepath.Base(m.media.Path))
+		_ = b.unmountMedia(m.driveID)
+		time.Sleep(300 * time.Millisecond)
 	}
 	b.teardownSession()
 	log.Printf("native console: window closed, session ended")
@@ -269,6 +287,12 @@ func (c *nativeConsole) buildMenus() {
 	appendMenu(c.menuView, mfString, idViewRefresh, "&Refresh screen")
 	appendMenu(c.menuView, mfSeparator, 0, "")
 	appendMenu(c.menuView, mfString, idViewLog, "Open &log")
+	appendMenu(c.menuView, mfSeparator, 0, "")
+	c.menuTheme = mk()
+	appendMenu(c.menuTheme, mfString, idThemeAuto, "Follow &Windows setting")
+	appendMenu(c.menuTheme, mfString, idThemeLight, "&Light")
+	appendMenu(c.menuTheme, mfString, idThemeDark, "&Dark")
+	appendMenu(c.menuView, mfPopup, c.menuTheme, "&Theme")
 
 	appendMenu(c.menu, mfPopup, c.menuPower, "&Power")
 	appendMenu(c.menu, mfPopup, c.menuKeys, "&Keyboard")
@@ -317,6 +341,29 @@ func (c *nativeConsole) updateMenus() {
 	checkMenu(c.menuView, idViewFit, c.fit)
 	checkMenu(c.menuView, idViewActual, !c.fit)
 	enableMenu(c.menuView, idViewLog, c.logPath != "")
+	checkMenu(c.menuTheme, idThemeAuto, c.themeMode == themeAuto)
+	checkMenu(c.menuTheme, idThemeLight, c.themeMode == themeLight)
+	checkMenu(c.menuTheme, idThemeDark, c.themeMode == themeDark)
+}
+
+// applyTheme (re)applies the light/dark theme to this window.
+func (c *nativeConsole) applyTheme() {
+	dark := isDark(c.themeMode)
+	old := c.pal
+	c.pal = newPalette(dark)
+	applyAppTheme(dark)
+	applyWindowTheme(c.hwnd, dark)
+	if dark {
+		c.sbText = rgb(200, 200, 200)
+		procDeleteObject.Call(c.sbBrush)
+		c.sbBrush, _, _ = procCreateSolidBrush.Call(rgb(32, 32, 32))
+	} else {
+		c.sbText = rgb(32, 32, 32)
+		procDeleteObject.Call(c.sbBrush)
+		c.sbBrush, _, _ = procCreateSolidBrush.Call(rgb(240, 240, 240))
+	}
+	old.free()
+	invalidate(c.hwnd, nil)
 }
 
 func consoleWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
@@ -325,7 +372,23 @@ func consoleWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 		return r
 	}
+	if r, ok := c.pal.menuBarMessage(hwnd, uint32(msg), wParam, lParam); ok {
+		return r
+	}
+	if uint32(msg) == themeChangedMsg() && themeChangedMsg() != 0 {
+		c.themeMode = loadThemeMode(c.dataDir)
+		c.applyTheme()
+		return 0
+	}
+	if uint32(msg) == quitConsoleMsg() && quitConsoleMsg() != 0 {
+		procDestroyWindow.Call(hwnd) // asked by the manager's Disconnect: no prompt
+		return 0
+	}
 	switch uint32(msg) {
+	case wmSettingChange:
+		if c.themeMode == themeAuto && isColorSetChange(lParam) {
+			c.applyTheme()
+		}
 	case msgUICall:
 		c.ui.drain()
 		return 0
@@ -526,7 +589,7 @@ func (c *nativeConsole) paint(hwnd uintptr) {
 	procFillRect.Call(hdc, uintptr(unsafe.Pointer(&sb)), c.sbBrush)
 	old, _, _ := procSelectObject.Call(hdc, c.font)
 	procSetBkMode.Call(hdc, transparent)
-	procSetTextColor.Call(hdc, rgb(200, 200, 200))
+	procSetTextColor.Call(hdc, c.sbText)
 	if c.statusText == "" {
 		c.statusText = c.buildStatus()
 	}
@@ -731,6 +794,10 @@ func (c *nativeConsole) onCommand(id int) {
 		if c.logPath != "" {
 			shellOpen(c.logPath)
 		}
+	case id == idThemeAuto, id == idThemeLight, id == idThemeDark:
+		c.themeMode = map[int]string{idThemeAuto: themeAuto, idThemeLight: themeLight, idThemeDark: themeDark}[id]
+		saveThemeMode(c.dataDir, c.themeMode) // broadcast also updates the other windows
+		c.applyTheme()
 	}
 }
 

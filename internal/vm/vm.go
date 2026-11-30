@@ -242,6 +242,8 @@ type Session struct {
 	slots     []Slot
 	requested sync.Once
 	reads     int
+	retries   int // attach retries after "already attached"
+	attachMu  sync.Mutex
 }
 
 // Slot is one virtual-drive slot as reported in VDISK_INFO (4 bytes each:
@@ -347,8 +349,12 @@ func (s *Session) handle(f apcp.Frame) error {
 		return s.respondVdiskInfo(f)
 	case apcp.MsgDeviceStatus: // 0x8410: BMC reports the drive's state / errors
 		if len(f.Payload) >= 6 {
+			disk := binary.BigEndian.Uint16(f.Payload[0:2])
 			code := int32(binary.BigEndian.Uint32(f.Payload[2:6]))
-			s.debug("← DEVICE_STATUS disk=%d %s", binary.BigEndian.Uint16(f.Payload[0:2]), deviceStatusText(code))
+			s.debug("← DEVICE_STATUS disk=%d %s", disk, deviceStatusText(code))
+			if code == 5 && disk == s.diskID && s.Media != nil {
+				go s.reattach()
+			}
 		} else {
 			s.debug("← DEVICE_STATUS payload=%x", f.Payload)
 		}
@@ -395,10 +401,41 @@ func (s *Session) respondVdiskInfo(f apcp.Frame) error {
 			s.debug("VDISK_REQUEST: %v", err)
 		}
 	})
-	if first {
-		return nil
+	// Later lists are status updates (the slots' states change after an
+	// attach). Re-sending VDISK_REQUEST here, as upstream did, made this BMC
+	// answer with DEVICE_STATUS 9; the Java client never re-sends.
+	_ = first
+	return nil
+}
+
+// reattach handles "mapping failed: drive already attached" — typically a
+// mapping left behind by an earlier session that ended without releasing it.
+// Like the Java client (which unmaps on this error), release the slot, then
+// attach again; after two failed attempts on a slot, try the next one.
+func (s *Session) reattach() {
+	s.attachMu.Lock()
+	defer s.attachMu.Unlock()
+	if s.Media == nil || s.retries >= 2*maxSlots(s.slots) {
+		s.debug("giving up re-attaching after %d attempts", s.retries)
+		return
 	}
-	return s.sendVdiskRequest(s.diskID)
+	s.retries++
+	if s.retries%2 == 0 && len(s.slots) > 1 {
+		s.diskID = uint16((int(s.diskID) + 1) % len(s.slots))
+	}
+	s.debug("slot busy — releasing and re-attaching to slot %d (attempt %d)", s.diskID, s.retries)
+	_ = s.sendVdiskRelease(s.diskID)
+	time.Sleep(700 * time.Millisecond)
+	if err := s.sendVdiskRequest(s.diskID); err != nil {
+		s.debug("VDISK_REQUEST: %v", err)
+	}
+}
+
+func maxSlots(sl []Slot) int {
+	if len(sl) == 0 {
+		return 1
+	}
+	return len(sl)
 }
 
 // requestOnce attaches to slot 0 if no VDISK_INFO arrived in time.

@@ -45,6 +45,8 @@ const (
 	idDisconnect = 1022
 	idStatus     = 1023
 	idLogs       = 1024
+	idThemeLabel = 1030
+	idThemeCombo = 1031
 
 	esNumber = 0x2000
 )
@@ -65,6 +67,8 @@ var managerLayout = []ctlSpec{
 	{idNew, "BUTTON", "&New", wsTabStop | bsPushButton, 0, 12, 370, 106, 28, false},
 	{idDelete, "BUTTON", "&Delete", wsTabStop | bsPushButton, 0, 126, 370, 106, 28, false},
 	{idLogs, "BUTTON", "Open &logs folder", wsTabStop | bsPushButton, 0, 12, 404, 220, 26, false},
+	{idThemeLabel, "STATIC", "Theme", ssLeft, 0, 12, 446, 52, 18, false},
+	{idThemeCombo, "COMBOBOX", "", wsTabStop | cbsDropDownList | wsVScroll, 0, 66, 442, 166, 200, false},
 
 	{1101, "STATIC", "Connection", ssLeft, 0, 250, 10, 300, 18, true},
 	{1102, "STATIC", "Name", ssLeft, 0, 250, 40, 105, 18, false},
@@ -93,7 +97,13 @@ var managerLayout = []ctlSpec{
 	{idStatus, "STATIC", "", ssLeft | ssNoPrefix, 0, 250, 378, 430, 52, false},
 }
 
-const managerClientW, managerClientH = 696, 440
+const managerClientW, managerClientH = 696, 478
+
+var themeChoices = []struct{ value, label string }{
+	{themeAuto, "Follow Windows setting"},
+	{themeLight, "Light"},
+	{themeDark, "Dark"},
+}
 
 var ipmiModes = []struct{ value, label string }{
 	{"same", "Same as console login"},
@@ -121,6 +131,9 @@ type nativeManager struct {
 	listIDs  []string
 	sessions map[string]*nsession // UI thread only
 	busy     bool
+
+	themeMode string
+	pal       *palette
 }
 
 var (
@@ -156,6 +169,8 @@ func runNativeManager() {
 
 	runtime.LockOSThread()
 	initNativeUI(dataDir)
+	m.themeMode = loadThemeMode(dataDir)
+	applyAppTheme(isDark(m.themeMode))
 	registerClass(managerClass, managerProcCb, 16 /* COLOR_BTNFACE+1 */)
 
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren)
@@ -174,6 +189,13 @@ func runNativeManager() {
 	for _, mode := range ipmiModes {
 		sendMsg(m.ctl[idIPMIMode], cbAddString, 0, uintptr(unsafe.Pointer(u16(mode.label))))
 	}
+	for i, t := range themeChoices {
+		sendMsg(m.ctl[idThemeCombo], cbAddString, 0, uintptr(unsafe.Pointer(u16(t.label))))
+		if t.value == m.themeMode {
+			sendMsg(m.ctl[idThemeCombo], cbSetCurSel, uintptr(i), 0)
+		}
+	}
+	m.applyTheme()
 	m.refreshList()
 	if len(m.l.profiles) > 0 {
 		m.selectProfile(m.l.profiles[0].ID)
@@ -230,7 +252,31 @@ func managerWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
 		return r
 	}
+	if uint32(msg) == themeChangedMsg() && themeChangedMsg() != 0 {
+		m.themeMode = loadThemeMode(m.l.dataDir)
+		for i, t := range themeChoices {
+			if t.value == m.themeMode {
+				sendMsg(m.ctl[idThemeCombo], cbSetCurSel, uintptr(i), 0)
+			}
+		}
+		m.applyTheme()
+		return 0
+	}
 	switch uint32(msg) {
+	case wmSettingChange:
+		if m.themeMode == themeAuto && isColorSetChange(lParam) {
+			m.applyTheme()
+		}
+	case wmCtlColorEdit, wmCtlColorListBox, wmCtlColorBtn, wmCtlColorStatic:
+		if br := m.pal.ctlColor(uint32(msg), wParam); br != 0 {
+			return br
+		}
+	case wmEraseBkgnd:
+		if m.pal != nil {
+			r := clientRect(hwnd)
+			procFillRect.Call(wParam, uintptr(unsafe.Pointer(&r)), m.pal.bg)
+			return 1
+		}
 	case msgUICall:
 		m.ui.drain()
 		return 0
@@ -292,7 +338,42 @@ func (m *nativeManager) onCommand(id, code int) {
 		m.forgetPin()
 	case idLogs:
 		shellOpen(filepath.Join(m.l.dataDir, "logs"))
+	case idThemeCombo:
+		if code == cbnSelChange {
+			i, _, _ := procSendMessageW.Call(m.ctl[idThemeCombo], cbGetCurSel, 0, 0)
+			if int(i) >= 0 && int(i) < len(themeChoices) {
+				m.themeMode = themeChoices[i].value
+				saveThemeMode(m.l.dataDir, m.themeMode) // broadcast reaches consoles too
+				m.applyTheme()
+			}
+		}
 	}
+}
+
+// applyTheme (re)applies light/dark to the window and every control.
+func (m *nativeManager) applyTheme() {
+	dark := isDark(m.themeMode)
+	old := m.pal
+	m.pal = newPalette(dark)
+	applyAppTheme(dark)
+	for _, s := range managerLayout {
+		kind := ""
+		switch {
+		case s.class == "EDIT":
+			kind = "edit"
+		case s.class == "COMBOBOX":
+			kind = "combo"
+		case s.class == "BUTTON" && s.style&bsAutoCheckBox == bsAutoCheckBox:
+			kind = "check"
+		case s.class == "BUTTON" || s.class == "LISTBOX":
+			kind = "explorer"
+		default:
+			continue
+		}
+		setControlTheme(m.ctl[s.id], dark, kind)
+	}
+	applyWindowTheme(m.hwnd, dark)
+	old.free()
 }
 
 // ---- form ----
@@ -803,13 +884,53 @@ func (m *nativeManager) disconnect() {
 	m.refreshList()
 }
 
+// killSession ends a console: ask its window to close (it then releases any
+// mounted image, so the BMC doesn't keep the drive attached), and kill the
+// process only if it hasn't exited after a few seconds.
 func (m *nativeManager) killSession(id string) {
 	s := m.sessions[id]
 	if s == nil {
 		return
 	}
-	_ = s.cmd.Process.Kill()
 	delete(m.sessions, id)
+	enumWantPID, enumFoundHwnd = uint32(s.pid), 0
+	procEnumWindows.Call(enumWindowsCb, 0)
+	if h := enumFoundHwnd; h != 0 && s.state == "running" {
+		postMsg(h, quitConsoleMsg(), 0, 0)
+		proc := s.cmd.Process
+		go func() {
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if !processAlive(proc.Pid) {
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			_ = proc.Kill()
+		}()
+		return
+	}
+	_ = s.cmd.Process.Kill()
+}
+
+var (
+	procOpenProcess        = modKernel32.NewProc("OpenProcess")
+	procGetExitCodeProcess = modKernel32.NewProc("GetExitCodeProcess")
+	procCloseHandle        = modKernel32.NewProc("CloseHandle")
+)
+
+// processAlive reports whether pid is still running (STILL_ACTIVE = 259).
+func processAlive(pid int) bool {
+	h, _, _ := procOpenProcess.Call(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, uintptr(pid))
+	if h == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(h)
+	var code uint32
+	if r, _, _ := procGetExitCodeProcess.Call(h, uintptr(unsafe.Pointer(&code))); r == 0 {
+		return false
+	}
+	return code == 259
 }
 
 // showConsole brings a running console's window to the front.
