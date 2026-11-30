@@ -39,6 +39,12 @@
   table.mounts td.mono { font-family: ui-monospace, Menlo, monospace; }
   table.mounts button.unmount { background: #732; color: #fdd; border: 1px solid #944; padding: 3px 10px; border-radius: 3px; cursor: pointer; }
   table.mounts button.unmount:hover { background: #944; }
+  .media-actions select { background: #2a2a2a; color: #ddd; border: 1px solid #444; padding: 6px 8px; font: inherit; border-radius: 3px; }
+  .media-actions input#media-path { flex: 1; min-width: 360px; max-width: 760px; font-family: ui-monospace, Consolas, Menlo, monospace; }
+  .media-actions button.primary-btn { background: #4a90e2; border-color: #6ab0ff; color: #fff; font-weight: 600; }
+  .media-actions button.primary-btn:hover { background: #5a9cec; }
+  .media-actions label.disabled { opacity: .45; }
+  .media-note { color: #888; margin: 0 0 14px; max-width: 760px; }
   #media-msg { margin-top: 12px; color: #e88; min-height: 1.2em; white-space: pre-wrap; }
   #media-msg.ok { color: #7d7; }
 
@@ -139,21 +145,20 @@
       <canvas id="screen" width="1024" height="768" tabindex="0"></canvas>
     </div>
     <div id="panel-media" class="panel-hidden">
+      <p class="media-note">Images are read directly from this PC's disk, sector by sector, as the server needs them. Nothing is uploaded or copied, so a multi-gigabyte ISO mounts instantly. One image can be mounted at a time.</p>
       <div class="media-actions">
-        <button data-mount="cd">Mount ISO (upload)…</button>
-        <button data-mount="usb">Mount USB image (upload)…</button>
-        <button data-mount="floppy">Mount Floppy (upload)…</button>
-        <input type="file" id="upload-file" style="display:none">
+        <select id="media-type" title="How the server should see the image">
+          <option value="cd">CD/DVD (.iso)</option>
+          <option value="usb">USB disk image (.img)</option>
+          <option value="floppy">Floppy image (.img)</option>
+        </select>
+        <label id="media-writable-wrap" title="Let the server write to the image file on this PC. Off = write-protected."><input type="checkbox" id="media-writable"> Allow writes</label>
       </div>
       <div class="media-actions">
-        <input type="text" id="server-path" placeholder="/server/local/path.iso">
-        <select id="server-type">
-          <option value="cd">CD-ROM (ISO)</option>
-          <option value="usb">USB image</option>
-          <option value="floppy">Floppy</option>
-        </select>
-        <label><input type="checkbox" id="server-writable"> writable</label>
-        <button id="mount-server">Mount server-side path</button>
+        <input type="text" id="media-path" list="media-recent" placeholder="C:\Images\installer.iso" spellcheck="false" autocomplete="off">
+        <datalist id="media-recent"></datalist>
+        <button id="media-browse" title="Pick an image file on this PC">Browse…</button>
+        <button id="media-mount" class="primary-btn">Mount</button>
       </div>
       <table class="mounts">
         <thead><tr>
@@ -848,8 +853,10 @@ document.getElementById('system-refresh').addEventListener('click', refreshSyste
 // --- media tab logic ---
 const mountsBody = document.getElementById('mounts-body');
 const mediaMsg = document.getElementById('media-msg');
-const uploadInput = document.getElementById('upload-file');
-let pendingUploadType = 'cd';
+const mediaType = document.getElementById('media-type');
+const mediaPath = document.getElementById('media-path');
+const mediaWritable = document.getElementById('media-writable');
+const mediaBrowse = document.getElementById('media-browse');
 
 function fmtBytes(n) {
   if (n < 1024) return n + ' B';
@@ -914,40 +921,43 @@ async function unmount(driveID) {
   }
 }
 
-document.querySelectorAll('button[data-mount]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    pendingUploadType = btn.dataset.mount;
-    uploadInput.value = '';
-    uploadInput.click();
-  });
+// Recently mounted images (this browser profile only), offered as suggestions.
+const RECENT_KEY = 'ipmiconsole.recentMedia';
+function loadRecent() { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); } catch (_) { return []; } }
+function saveRecent(path, type) {
+  const list = [{ path, type }, ...loadRecent().filter(x => x.path !== path)].slice(0, 10);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch (_) {}
+  renderRecent();
+}
+function renderRecent() {
+  document.getElementById('media-recent').innerHTML = loadRecent()
+    .map(x => `<option value="${escapeHTML(x.path)}">${escapeHTML(x.type)}</option>`).join('');
+}
+function dirOf(p) { const i = Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/')); return i > 0 ? p.slice(0, i) : ''; }
+
+// CD images are always read-only; writes only make sense for USB/floppy.
+function syncWritable() {
+  const cd = mediaType.value === 'cd';
+  mediaWritable.disabled = cd;
+  if (cd) mediaWritable.checked = false;
+  document.getElementById('media-writable-wrap').classList.toggle('disabled', cd);
+}
+mediaType.addEventListener('change', syncWritable);
+// Picking a recent entry or typing an .iso path selects the matching type.
+mediaPath.addEventListener('input', () => {
+  const hit = loadRecent().find(x => x.path === mediaPath.value);
+  if (hit) mediaType.value = hit.type;
+  else if (/\.iso$/i.test(mediaPath.value)) mediaType.value = 'cd';
+  syncWritable();
 });
 
-uploadInput.addEventListener('change', async () => {
-  const f = uploadInput.files[0];
-  if (!f) return;
-  showMsg('uploading ' + f.name + ' (' + fmtBytes(f.size) + ')…', true);
-  const fd = new FormData();
-  fd.append('file', f);
-  const q = tokenQuery() + (tokenQuery() ? '&' : '?') + 'type=' + encodeURIComponent(pendingUploadType);
-  try {
-    const r = await fetch('/api/vm/upload' + q, {
-      method: 'POST',
-      credentials: 'same-origin',
-      body: fd,
-    });
-    if (!r.ok) throw new Error(await r.text());
-    showMsg('mounted ' + f.name, true);
-    refreshMounts();
-  } catch (e) {
-    showMsg('upload failed: ' + e.message, false);
-  }
-});
-
-document.getElementById('mount-server').addEventListener('click', async () => {
-  const path = document.getElementById('server-path').value.trim();
-  const type = document.getElementById('server-type').value;
-  const writable = document.getElementById('server-writable').checked;
-  if (!path) { showMsg('server path required', false); return; }
+async function mountLocal() {
+  const path = mediaPath.value.trim().replace(/^"(.*)"$/, '$1');
+  const type = mediaType.value;
+  const writable = mediaWritable.checked && type !== 'cd';
+  if (!path) { showMsg('Choose an image with Browse…, or type its full path.', false); mediaPath.focus(); return; }
+  if (writable && !confirm('The server will be able to modify ' + path + '. Continue?')) return;
+  showMsg('mounting ' + path + '…', true);
   try {
     const r = await fetch('/api/vm/mount' + tokenQuery(), {
       method: 'POST',
@@ -955,13 +965,48 @@ document.getElementById('mount-server').addEventListener('click', async () => {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({type, path, writable}),
     });
-    if (!r.ok) throw new Error(await r.text());
-    showMsg('mounted ' + path, true);
+    if (!r.ok) throw new Error((await r.text()).trim());
+    showMsg('Mounted ' + path + (writable ? ' (writable)' : ' (read-only)'), true);
+    saveRecent(path, type);
     refreshMounts();
   } catch (e) {
-    showMsg('mount failed: ' + e.message, false);
+    showMsg('Mount failed: ' + e.message, false);
   }
-});
+}
+
+async function browseLocal() {
+  mediaBrowse.disabled = true;
+  showMsg('Choose a file in the dialog…', true);
+  try {
+    const recent = loadRecent()[0];
+    const r = await fetch('/api/vm/browse' + tokenQuery(), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ type: mediaType.value, initial_dir: dirOf(mediaPath.value.trim()) || (recent ? dirOf(recent.path) : '') }),
+    });
+    if (!r.ok) throw new Error((await r.text()).trim());
+    const j = await r.json();
+    if (j.cancelled || !j.path) { showMsg('', true); return; }
+    mediaPath.value = j.path;
+    if (/\.iso$/i.test(j.path)) { mediaType.value = 'cd'; syncWritable(); }
+    await mountLocal();
+  } catch (e) {
+    showMsg('Browse failed: ' + e.message, false);
+  } finally {
+    mediaBrowse.disabled = false;
+  }
+}
+
+mediaBrowse.addEventListener('click', browseLocal);
+document.getElementById('media-mount').addEventListener('click', mountLocal);
+mediaPath.addEventListener('keydown', e => { if (e.key === 'Enter') mountLocal(); });
+// Hide Browse where the engine has no native dialog (non-Windows builds).
+fetch('/api/info' + tokenQuery()).then(r => r.ok ? r.json() : null).then(j => {
+  if (j && !j.nativePicker) mediaBrowse.style.display = 'none';
+  if (j && j.os && j.os !== 'windows') mediaPath.placeholder = '/path/to/image.iso';
+}).catch(() => {});
+renderRecent(); syncWritable();
 
 // Poll status every 3s while the Media tab is visible.
 setInterval(() => {

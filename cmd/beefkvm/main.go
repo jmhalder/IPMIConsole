@@ -171,14 +171,17 @@ func main() {
 	http.Handle("/api/vm/mount", bridge.gate(http.HandlerFunc(bridge.handleVMMount)))
 	http.Handle("/api/vm/unmount", bridge.gate(http.HandlerFunc(bridge.handleVMUnmount)))
 	http.Handle("/api/vm/status", bridge.gate(http.HandlerFunc(bridge.handleVMStatus)))
-	http.Handle("/api/vm/upload", bridge.gate(http.HandlerFunc(bridge.handleVMUpload)))
+	http.Handle("/api/vm/browse", bridge.gate(http.HandlerFunc(bridge.handleVMBrowse)))
+	// /api/vm/upload (copy the image through the browser first) is no longer
+	// routed: media is mounted straight from the local disk instead.
 	bridge.registerIPMIHandlers(http.DefaultServeMux)
 	http.Handle("/api/info", bridge.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		title := os.Getenv("BEEFKVM_TITLE")
 		if title == "" {
 			title = *host
 		}
-		writeJSON(w, map[string]any{"title": title, "host": *host, "version": version})
+		writeJSON(w, map[string]any{"title": title, "host": *host, "version": version,
+			"nativePicker": pickerAvailable(), "os": runtime.GOOS})
 	})))
 
 	// Started by the connection manager: exit once no console window has been
@@ -1240,26 +1243,10 @@ func (b *bridge) handleVMMount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if req.Path == "" {
-		http.Error(w, "path required", http.StatusBadRequest)
-		return
-	}
-
-	var media *vm.Media
-	var err error
-	switch req.Type {
-	case "cd":
-		media, err = vm.OpenCD(req.Path)
-	case "usb":
-		media, err = vm.OpenUSB(req.Path, false, 0)
-	case "floppy":
-		media, err = vm.OpenFloppy(req.Path, req.Writable)
-	default:
-		http.Error(w, "type must be cd|usb|floppy", http.StatusBadRequest)
-		return
-	}
+	// Opened in place on this PC and read on demand — never copied.
+	media, err := openLocalMedia(req.Type, req.Path, req.Writable)
 	if err != nil {
-		http.Error(w, "open media: "+err.Error(), http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 

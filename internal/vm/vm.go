@@ -112,6 +112,35 @@ func OpenUSB(path string, create bool, sizeBytes int64) (*Media, error) {
 	}, nil
 }
 
+// OpenUSBReadOnly opens path as a write-protected USB drive image (block size
+// 512). The file is opened read-only, the BMC is told the disk is
+// write-protected, and any write request is refused, so the image on disk can
+// never be modified by the target.
+func OpenUSBReadOnly(path string) (*Media, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	name := []byte(pathBase(path))
+	if len(name) > 96 {
+		name = name[:96]
+	}
+	return &Media{
+		Path:       path,
+		f:          f,
+		blockSize:  512,
+		blocks:     st.Size() / 512,
+		name:       name,
+		readOnly:   true,
+		deviceType: 0x06, // Hard disk / USB stick
+	}, nil
+}
+
 // OpenFloppy opens path as a floppy disk image (block size 512, read-only or writable).
 // Standard floppy sizes: 1.44MB = 2880 sectors, 720KB = 1440 sectors, 1.2MB = 2400 sectors.
 func OpenFloppy(path string, writable bool) (*Media, error) {
