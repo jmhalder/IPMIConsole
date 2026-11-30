@@ -33,6 +33,21 @@ type paletteCache struct {
 	entropy int       // vb.c: bits-per-pixel (0..2)
 }
 
+// Default palette-cache contents, as 24-bit [Y Cb Cr]: black, white and two
+// greys (com.avocent.kvm.a.a.e.a()).
+var paletteDefaults = [4]uint32{0x008080, 0xFF8080, 0x808080, 0xC08080}
+
+// reset restores the default colours and slot indices. The reference client
+// does this at the start of every packet (a.a(int,int) calls vb.a()), and the
+// BMC relies on it: tiles that use the default black without sending it would
+// otherwise paint YCbCr 0,0,0, which is bright green.
+func (p *paletteCache) reset() {
+	for i := range p.colors {
+		p.colors[i] = 0xFF000000 | paletteDefaults[i]
+		p.index[i] = i
+	}
+}
+
 // AvocentDecoder is a stateful decoder for the packet-134 codec.
 type AvocentDecoder struct {
 	// bit buffer: top 32 bits of nb hold the current state; new bits
@@ -89,6 +104,7 @@ type AvocentDecoder struct {
 // NewAvocentDecoder returns a decoder ready for a fresh stream.
 func NewAvocentDecoder() *AvocentDecoder {
 	d := &AvocentDecoder{q: 8, forceY: -1, forceC: -1}
+	d.vb.reset()
 	d.qY = buildAvoQuant(quantY[7])
 	d.qC = buildAvoQuant(quantC[7])
 	return d
@@ -234,6 +250,7 @@ func (d *AvocentDecoder) decodeBody(fb *Framebuffer, payload []byte) int {
 	d.dcY = 0
 	d.dcCb = 0
 	d.dcCr = 0
+	d.vb.reset()
 	d.lastOpCount = 0
 	d.opTrail = d.opTrail[:0]
 	d.consumedB = 0
