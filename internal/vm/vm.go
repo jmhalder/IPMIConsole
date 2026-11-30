@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -242,8 +243,17 @@ type Session struct {
 	slots     []Slot
 	requested sync.Once
 	reads     int
-	retries   int // attach retries after "already attached"
+	out       []byte    // reused buffer for read answers
+	stats     readStats // throughput accounting for the log
+	retries   int       // attach retries after "already attached"
 	attachMu  sync.Mutex
+}
+
+type readStats struct {
+	since, lastDone time.Time
+	busy, wait      time.Duration
+	reads           int
+	bytes           int64
 }
 
 // Slot is one BMC virtual-drive slot from VDISK_INFO, decoded like the
@@ -485,6 +495,7 @@ func (s *Session) requestOnce(_ []Slot) {
 //	payload[6..9] : number of blocks (int)
 //	payload[10..13]: blocking factor (int)
 func (s *Session) respondVdiskRead(f apcp.Frame) error {
+	arrived := time.Now()
 	if len(f.Payload) < 14 {
 		return fmt.Errorf("vm: VDISK_READ payload too short: %d", len(f.Payload))
 	}
@@ -504,30 +515,100 @@ func (s *Session) respondVdiskRead(f apcp.Frame) error {
 		return s.sendClientStatus(diskID, 2) // error
 	}
 
-	// Read in chunks of blkFactor at a time (matches Java loop).
+	// Build the whole answer (one READ_DATA frame per blkFactor blocks, as
+	// the Java client sends them, then CLIENT_STATUS) in one buffer and send
+	// it with a single write. Every write on this TLS 1.0 connection costs
+	// the BMC's small CPU an extra record (Go splits each CBC write 1/n-1)
+	// and an extra packet, and the sectors are read straight into the frame.
 	bytesPerBlock := s.Media.blockSize
-	buf := make([]byte, blkFactor*bytesPerBlock)
+	out := s.out[:0]
 	remaining := nBlks
 	current := startBlk
 	for remaining > 0 {
-		chunk := remaining
-		if chunk > blkFactor {
-			chunk = blkFactor
-		}
+		chunk := min(remaining, blkFactor)
 		length := chunk * bytesPerBlock
+		var body []byte
+		out, body = appendFrame(out, apcp.MsgVdiskReadData, 10+length)
+		binary.BigEndian.PutUint16(body[0:2], diskID)
+		binary.BigEndian.PutUint32(body[2:6], uint32(current))
+		binary.BigEndian.PutUint32(body[6:10], uint32(chunk))
+		data := body[10:]
 		off := int64(current) * int64(bytesPerBlock)
-		if _, err := s.Media.f.ReadAt(buf[:length], off); err != nil && err != io.EOF {
+		n, err := s.Media.f.ReadAt(data, off)
+		if err != nil && err != io.EOF {
 			s.debug("read: %v", err)
+			s.out = out[:0]
 			return s.sendClientStatus(diskID, 2)
 		}
-		if err := s.sendVdiskReadData(diskID, current, chunk, buf[:length]); err != nil {
-			return err
-		}
-		s.Media.bytesRead.Add(uint64(length))
+		clear(data[n:]) // past the end of the image: zeros, not stale bytes
 		remaining -= chunk
 		current += chunk
 	}
-	return s.sendClientStatus(diskID, 0)
+	var st []byte
+	out, st = appendFrame(out, apcp.MsgClientStatus, 6)
+	binary.BigEndian.PutUint16(st[0:2], diskID)
+	binary.BigEndian.PutUint32(st[2:6], 0)
+	s.out = out[:0]
+	if err := s.writeRaw(out); err != nil {
+		return err
+	}
+	s.Media.bytesRead.Add(uint64(nBlks * bytesPerBlock))
+	s.readStats(arrived, nBlks*bytesPerBlock)
+	return nil
+}
+
+// appendFrame appends an AVMP header for a frame of type typ with an n-byte
+// payload to out, and returns the extended buffer and the payload slice to
+// fill in.
+func appendFrame(out []byte, typ uint16, n int) ([]byte, []byte) {
+	start := len(out)
+	total := apcp.AVMPHeaderLen + n
+	out = slices.Grow(out, total)[:start+total]
+	copy(out[start:start+4], apcp.MagicAVMP[:])
+	binary.BigEndian.PutUint32(out[start+4:start+8], uint32(total))
+	binary.BigEndian.PutUint16(out[start+8:start+10], typ)
+	return out, out[start+apcp.AVMPHeaderLen:]
+}
+
+// writeRaw writes already-encoded frames under the shared write lock.
+func (s *Session) writeRaw(b []byte) error {
+	s.WriteMu.Lock()
+	defer s.WriteMu.Unlock()
+	_, err := s.Conn.Write(b)
+	return err
+}
+
+// readStats logs virtual-media throughput every 10 s while the BMC is
+// reading, split into the time we take per read (file read + send) and the
+// time spent waiting for the BMC's next request, so a slow transfer shows
+// which side it's waiting on.
+func (s *Session) readStats(arrived time.Time, n int) {
+	done := time.Now()
+	st := &s.stats
+	if st.since.IsZero() {
+		st.since = arrived
+	}
+	if !st.lastDone.IsZero() {
+		if gap := arrived.Sub(st.lastDone); gap < 2*time.Second { // ignore idle pauses
+			st.wait += gap
+		}
+	}
+	st.lastDone = done
+	st.busy += done.Sub(arrived)
+	st.reads++
+	st.bytes += int64(n)
+	if wall := done.Sub(st.since); wall >= 10*time.Second {
+		active := st.busy + st.wait
+		if active <= 0 {
+			active = time.Millisecond
+		}
+		s.debug("throughput: %.1f MB in %.0f s (%.2f MB/s while reading); %d reads of %.0f KB avg; per read %.2f ms ours, %.2f ms waiting for the BMC",
+			float64(st.bytes)/1e6, wall.Seconds(), float64(st.bytes)/1e6/active.Seconds(),
+			st.reads, float64(st.bytes)/1024/float64(st.reads),
+			float64(st.busy.Microseconds())/1000/float64(st.reads),
+			float64(st.wait.Microseconds())/1000/float64(st.reads))
+		*st = readStats{}
+	}
 }
 
 // respondVdiskWrite honours a BMC write request for writable USB devices.
