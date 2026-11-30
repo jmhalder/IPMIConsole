@@ -246,19 +246,28 @@ type Session struct {
 	attachMu  sync.Mutex
 }
 
-// Slot is one virtual-drive slot as reported in VDISK_INFO (4 bytes each:
-// two bytes, then a big-endian short; exact semantics unconfirmed, logged
-// for diagnosis).
+// Slot is one BMC virtual-drive slot from VDISK_INFO, decoded like the
+// Avocent VirtualMedia client's DriveInfo: drive type, status (0 = free),
+// capabilities.
 type Slot struct {
-	A, B byte
-	C    uint16
+	Type   byte
+	Status byte
+	Caps   uint16
 }
+
+// Drive types (com.avocent.vm.DriveInfo).
+const (
+	SlotRemovable = 1 // USB disk
+	SlotCD        = 2
+	SlotFloppy    = 4
+	SlotSmartCard = 8
+)
 
 // DiskID reports the slot the image was attached to.
 func (s *Session) DiskID() uint16 { return s.diskID }
 
 // parseSlots decodes a VDISK_INFO payload: [0..1] disk id, [2..3] count,
-// then count × {byte, byte, uint16} (com.avocent.vm.ib in the Java client).
+// then count × {type, status, capabilities(BE16)} (com.avocent.vm.VDiskInfo).
 func parseSlots(p []byte) []Slot {
 	if len(p) < 4 {
 		return nil
@@ -267,23 +276,35 @@ func parseSlots(p []byte) []Slot {
 	var out []Slot
 	for i := 0; i < n && 4+4*i+4 <= len(p); i++ {
 		o := 4 + 4*i
-		out = append(out, Slot{A: p[o], B: p[o+1], C: binary.BigEndian.Uint16(p[o+2 : o+4])})
+		out = append(out, Slot{Type: p[o], Status: p[o+1], Caps: binary.BigEndian.Uint16(p[o+2 : o+4])})
 	}
 	return out
 }
 
-// chooseSlot picks the slot for this media: the first slot advertising the
-// media's device type (CD-ROM 0x05, disk 0x06, floppy 0x00) in either type
-// byte, else slot 0 — upstream's fixed choice.
-func chooseSlot(slots []Slot, deviceType byte, isCD bool) uint16 {
-	if isCD {
+// wantedSlotTypes lists the drive types this media may use, in preference
+// order (ApplianceSession.mapDrive: ISO → CD; images → removable, or floppy
+// for small floppy images).
+func (m *Media) wantedSlotTypes() []byte {
+	switch {
+	case m.isCD:
+		return []byte{SlotCD}
+	case m.isFloppy:
+		return []byte{SlotFloppy, SlotRemovable}
+	}
+	return []byte{SlotRemovable}
+}
+
+// chooseSlot is ApplianceSession.remoteDeviceAvailable: the first slot of a
+// wanted type whose status is 0 (free). ok=false if there is none.
+func chooseSlot(slots []Slot, types []byte) (uint16, bool) {
+	for _, t := range types {
 		for i, sl := range slots {
-			if sl.A == 0x05 || sl.B == 0x05 {
-				return uint16(i)
+			if sl.Type == t && sl.Status == 0 {
+				return uint16(i), true
 			}
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // deviceStatusText names DEVICE_STATUS codes as the Java client's messages
@@ -320,7 +341,7 @@ func (s *Session) Run() error {
 			return err
 		}
 		go func() {
-			time.Sleep(3 * time.Second)
+			time.Sleep(6 * time.Second)
 			s.requestOnce(nil)
 		}()
 	}
@@ -382,71 +403,76 @@ func (s *Session) handle(f apcp.Frame) error {
 	return nil
 }
 
-// respondVdiskInfo handles VDISK_INFO: the BMC's list of virtual-drive
-// slots (in reply to GET_VDISK_INFO, or spontaneously). The first one picks
-// the slot and attaches the image; later ones re-announce it, as upstream did.
+// respondVdiskInfo handles VDISK_INFO, the BMC's slot list. The first list
+// on a new session can be a not-ready placeholder (on the MD90-FS0: three
+// slots of type 0, status 2), so attach as soon as a list shows a free slot
+// of the right type, exactly once.
 func (s *Session) respondVdiskInfo(f apcp.Frame) error {
 	slots := parseSlots(f.Payload)
-	s.debug("← VDISK_INFO payload=%x slots=%+v", f.Payload[:min(len(f.Payload), 40)], slots)
+	s.debug("← VDISK_INFO slots=%+v", slots)
 	if s.Media == nil {
 		return nil
 	}
-	first := false
-	s.requested.Do(func() {
-		first = true
-		s.slots = slots
-		s.diskID = chooseSlot(slots, s.Media.deviceType, s.Media.isCD)
-		s.debug("attaching %s image to slot %d", s.Media.Type(), s.diskID)
-		if err := s.sendVdiskRequest(s.diskID); err != nil {
-			s.debug("VDISK_REQUEST: %v", err)
-		}
-	})
-	// Later lists are status updates (the slots' states change after an
-	// attach). Re-sending VDISK_REQUEST here, as upstream did, made this BMC
-	// answer with DEVICE_STATUS 9; the Java client never re-sends.
-	_ = first
+	s.attachMu.Lock()
+	s.slots = slots
+	s.attachMu.Unlock()
+	if slot, ok := chooseSlot(slots, s.Media.wantedSlotTypes()); ok {
+		s.attach(slot)
+	}
 	return nil
 }
 
+// attach sends the mapping request for slot, once per session.
+func (s *Session) attach(slot uint16) {
+	s.requested.Do(func() {
+		s.diskID = slot
+		s.debug("attaching %s image (%d × %d-byte blocks) to slot %d", s.Media.Type(), s.Media.blocks, s.Media.blockSize, slot)
+		if err := s.sendVdiskRequest(slot); err != nil {
+			s.debug("map request: %v", err)
+		}
+	})
+}
+
 // reattach handles "mapping failed: drive already attached" — typically a
-// mapping left behind by an earlier session that ended without releasing it.
-// Like the Java client (which unmaps on this error), release the slot, then
-// attach again; after two failed attempts on a slot, try the next one.
+// mapping left over from an earlier session that ended without releasing
+// it. Release the slot and map it again, once.
 func (s *Session) reattach() {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
-	if s.Media == nil || s.retries >= 2*maxSlots(s.slots) {
-		s.debug("giving up re-attaching after %d attempts", s.retries)
+	if s.Media == nil || s.retries >= 1 {
 		return
 	}
 	s.retries++
-	if s.retries%2 == 0 && len(s.slots) > 1 {
-		s.diskID = uint16((int(s.diskID) + 1) % len(s.slots))
-	}
-	s.debug("slot busy — releasing and re-attaching to slot %d (attempt %d)", s.diskID, s.retries)
+	s.debug("slot %d busy — releasing and mapping again", s.diskID)
 	_ = s.sendVdiskRelease(s.diskID)
 	time.Sleep(700 * time.Millisecond)
 	if err := s.sendVdiskRequest(s.diskID); err != nil {
-		s.debug("VDISK_REQUEST: %v", err)
+		s.debug("map request: %v", err)
 	}
 }
 
-func maxSlots(sl []Slot) int {
-	if len(sl) == 0 {
-		return 1
-	}
-	return len(sl)
-}
-
-// requestOnce attaches to slot 0 if no VDISK_INFO arrived in time.
+// requestOnce is the fallback when no usable slot list arrived in time:
+// map to the first slot of the right type in the last list (even if not
+// marked free), else slot 0.
 func (s *Session) requestOnce(_ []Slot) {
-	s.requested.Do(func() {
-		if s.Media == nil {
-			return
+	if s.Media == nil {
+		return
+	}
+	s.attachMu.Lock()
+	slots := s.slots
+	s.attachMu.Unlock()
+	slot := uint16(0)
+	for i, sl := range slots {
+		if sl.Type == s.Media.wantedSlotTypes()[0] {
+			slot = uint16(i)
+			break
 		}
-		s.debug("no VDISK_INFO from BMC — attaching %s image to slot 0", s.Media.Type())
-		if err := s.sendVdiskRequest(0); err != nil {
-			s.debug("VDISK_REQUEST: %v", err)
+	}
+	s.requested.Do(func() {
+		s.diskID = slot
+		s.debug("no free %s slot reported — mapping to slot %d anyway", s.Media.Type(), slot)
+		if err := s.sendVdiskRequest(slot); err != nil {
+			s.debug("map request: %v", err)
 		}
 	})
 }
@@ -600,35 +626,105 @@ func (s *Session) Detach(diskID uint16) error {
 	return closeErr
 }
 
-// sendVdiskRequest sends VDISK_REQUEST (0x0210) offering a disk image.
-// Payload layout (PacketAVMP.setVDiskRequestFieldsForCd):
+// isoTOC is the CD table of contents the Avocent VirtualMedia client sends
+// for every ISO image (LocalDrives.getCdTocFromImage): a READ TOC format-0
+// response with one data track at LBA 0 and a fixed lead-out.
+var isoTOC = []byte{
+	0x00, 0x12, 0x01, 0x01, // data length 18, first/last track 1
+	0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // track 1: data, LBA 0
+	0x00, 0x14, 0xAA, 0x00, 0x00, 0x11, 0x76, 0xE0, // lead-out
+}
+
+// sendVdiskRequest maps the media to slot diskID, exactly as the Avocent
+// VirtualMedia client (avctVM.jar, ApplianceSession.cmdMapCdDrive /
+// cmdMapFloppyDrive and PacketAVMP.setVDiskRequest*Fields) does:
 //
-//	payload[0..1]: disk id (short)
-//	payload[2..5]: sector count (int)
-//	payload[6..9]: blocks (int)
-//	payload[10]  : read-only flag
-//	payload[11]  : min(blocks, 255) — legacy
-//	payload[12..13]: name length
-//	payload[14..]: name bytes
+// CD (VDISK_REQUEST 0x0210):
+//
+//	[0..1] disk  [2..5] block size  [6..9] blocks  [10] 1 (read-only)
+//	[11] min(blocks,255)  [12..13] TOC length  [14..] TOC
+//
+// USB / floppy (VDISK_REQUEST2 0x0211):
+//
+//	[0..1] disk  [2..5] block size  [6..9] blocks  [10] read-only
+//	[11] min(blocks,255)  [12..13] cylinders  [14] heads  [15] sectors
+//
+// Upstream beefkvm sent the block count in place of the block size and the
+// file name in place of the TOC/geometry, which this BMC rejected.
 func (s *Session) sendVdiskRequest(diskID uint16) error {
-	nameLen := len(s.Media.name)
-	body := make([]byte, 14+nameLen)
-	binary.BigEndian.PutUint16(body[0:2], diskID)
-	binary.BigEndian.PutUint32(body[2:6], uint32(s.Media.blocks))
-	binary.BigEndian.PutUint32(body[6:10], uint32(s.Media.blocks))
-	if s.Media.readOnly {
+	m := s.Media
+	blocks := uint32(m.blocks)
+	small := byte(0xFF)
+	if blocks <= 255 {
+		small = byte(blocks)
+	}
+	if m.isCD {
+		body := make([]byte, 14+len(isoTOC))
+		binary.BigEndian.PutUint16(body[0:2], diskID)
+		binary.BigEndian.PutUint32(body[2:6], uint32(m.blockSize))
+		binary.BigEndian.PutUint32(body[6:10], blocks)
 		body[10] = 1
-	} else {
-		body[10] = 0
+		body[11] = small
+		binary.BigEndian.PutUint16(body[12:14], uint16(len(isoTOC)))
+		copy(body[14:], isoTOC)
+		return s.send(apcp.MsgVdiskRequest, body)
 	}
-	if s.Media.blocks > 255 {
-		body[11] = 0xFF
-	} else {
-		body[11] = byte(s.Media.blocks)
+	c, h, sec := m.Geometry()
+	body := make([]byte, 16)
+	binary.BigEndian.PutUint16(body[0:2], diskID)
+	binary.BigEndian.PutUint32(body[2:6], uint32(m.blockSize))
+	binary.BigEndian.PutUint32(body[6:10], blocks)
+	if m.readOnly {
+		body[10] = 1
 	}
-	binary.BigEndian.PutUint16(body[12:14], uint16(nameLen))
-	copy(body[14:], s.Media.name)
-	return s.send(apcp.MsgVdiskRequest, body)
+	body[11] = small
+	binary.BigEndian.PutUint16(body[12:14], uint16(c))
+	body[14] = byte(h)
+	body[15] = byte(sec)
+	return s.send(apcp.MsgVdiskRequest2, body)
+}
+
+// Geometry returns cylinders/heads/sectors for a disk image like
+// LocalDrive.queryCHS: heads and sectors-per-track from the boot sector's
+// BPB when it has a plausible one, standard floppy geometries by size,
+// otherwise 255/63; cylinders from the block count; images over 8 GB
+// report 16383/16/63.
+func (m *Media) Geometry() (cyl, heads, sectors int) {
+	blocks := m.blocks
+	if blocks > 16450560 {
+		return 16383, 16, 63
+	}
+	switch blocks {
+	case 2880:
+		heads, sectors = 2, 18 // 1.44 MB
+	case 5760:
+		heads, sectors = 2, 36 // 2.88 MB
+	case 2400:
+		heads, sectors = 2, 15 // 1.2 MB
+	case 1440:
+		heads, sectors = 2, 9 // 720 KB
+	}
+	if heads == 0 && m.f != nil {
+		bs := make([]byte, 512)
+		if n, _ := m.f.ReadAt(bs, 0); n == 512 && bs[510] == 0x55 && bs[511] == 0xAA {
+			spt := int(binary.LittleEndian.Uint16(bs[0x18:0x1A]))
+			nh := int(binary.LittleEndian.Uint16(bs[0x1A:0x1C]))
+			if spt >= 1 && spt <= 63 && nh >= 1 && nh <= 255 {
+				heads, sectors = nh, spt
+			}
+		}
+	}
+	if heads == 0 {
+		heads, sectors = 255, 63
+	}
+	cyl = int(blocks / int64(heads*sectors))
+	if cyl < 1 {
+		cyl = 1
+	}
+	if cyl > 65535 {
+		cyl = 65535
+	}
+	return cyl, heads, sectors
 }
 
 // sendVdiskRequestCD is deprecated, use sendVdiskRequest.
