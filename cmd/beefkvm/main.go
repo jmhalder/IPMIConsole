@@ -55,6 +55,13 @@ var webFS embed.FS
 var version = "dev"
 
 func main() {
+	// Double-clicked (no arguments, no BMC_HOST) or started with --gui: run the
+	// connection manager instead of a single console session. The manager
+	// re-executes this binary in console mode for each BMC it connects to.
+	if launcherRequested() {
+		runLauncher()
+		return
+	}
 	var (
 		host     = flag.String("host", envOr("BMC_HOST", ""), "BMC host")
 		port     = flag.Int("port", 2068, "BMC port")
@@ -98,6 +105,11 @@ func main() {
 		log.Fatalf("beefkvm: rand: %v", err)
 	}
 	token := hex.EncodeToString(tokenBytes)
+	// The connection manager generates the token itself so it can open the
+	// console window without scraping our log output.
+	if t := os.Getenv("BEEFKVM_TOKEN"); len(t) >= 32 {
+		token = t
+	}
 
 	bridge := &bridge{
 		bmcAddr: bmcAddr,
@@ -161,6 +173,20 @@ func main() {
 	http.Handle("/api/vm/status", bridge.gate(http.HandlerFunc(bridge.handleVMStatus)))
 	http.Handle("/api/vm/upload", bridge.gate(http.HandlerFunc(bridge.handleVMUpload)))
 	bridge.registerIPMIHandlers(http.DefaultServeMux)
+	http.Handle("/api/info", bridge.gate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		title := os.Getenv("BEEFKVM_TITLE")
+		if title == "" {
+			title = *host
+		}
+		writeJSON(w, map[string]any{"title": title, "host": *host, "version": version})
+	})))
+
+	// Started by the connection manager: exit once no console window has been
+	// attached for a while and nothing is mounted, so closing the window ends
+	// the BMC session instead of leaving it running in the background.
+	if d, err := time.ParseDuration(os.Getenv("BEEFKVM_IDLE_EXIT")); err == nil && d > 0 {
+		go bridge.exitWhenIdle(d)
+	}
 
 	log.Printf("beefkvm: listening on http://%s?t=%s", *listen, token)
 	log.Printf("beefkvm: (open the URL above; the token cookie is set on first visit)")
@@ -285,6 +311,7 @@ type subscriber struct {
 	conn *websocket.Conn
 	send chan []byte
 	done chan struct{}
+	quit chan struct{} // closed by readWS when the browser disconnects
 }
 
 func (b *bridge) connectBMC() error {
@@ -959,7 +986,7 @@ func (b *bridge) serveWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	sub := &subscriber{conn: c, send: make(chan []byte, 4), done: make(chan struct{})}
+	sub := &subscriber{conn: c, send: make(chan []byte, 4), done: make(chan struct{}), quit: make(chan struct{})}
 	b.sinkMu.Lock()
 	b.subs = append(b.subs, sub)
 	b.sinkMu.Unlock()
@@ -980,6 +1007,7 @@ func (b *bridge) writeWS(sub *subscriber) {
 	defer func() {
 		close(sub.done)
 		sub.conn.Close()
+		b.removeSubscriber(sub)
 	}()
 	for {
 		select {
@@ -987,11 +1015,59 @@ func (b *bridge) writeWS(sub *subscriber) {
 			if err := sub.conn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
 				return
 			}
+		case <-sub.quit:
+			// Reader saw the browser go away. Without this the writer would
+			// block until the next dirty frame (never, on a static screen)
+			// and the dead subscriber would stay in b.subs forever.
+			return
+		}
+	}
+}
+
+// removeSubscriber drops sub from the fan-out list once its socket is gone.
+func (b *bridge) removeSubscriber(sub *subscriber) {
+	b.sinkMu.Lock()
+	defer b.sinkMu.Unlock()
+	for i, s := range b.subs {
+		if s == sub {
+			b.subs = append(b.subs[:i], b.subs[i+1:]...)
+			return
+		}
+	}
+}
+
+// viewerCount reports how many browser consoles are attached.
+func (b *bridge) viewerCount() int {
+	b.sinkMu.Lock()
+	defer b.sinkMu.Unlock()
+	return len(b.subs)
+}
+
+// exitWhenIdle ends the process after `idle` with no console attached and no
+// virtual media mounted. The first window gets a generous grace period to
+// open; after that, a page reload or brief network blip fits well inside idle.
+func (b *bridge) exitWhenIdle(idle time.Duration) {
+	const tick = 5 * time.Second
+	quiet := -60 * time.Second // grace for the first window to attach
+	for range time.Tick(tick) {
+		b.mountsMu.Lock()
+		mounted := len(b.mounts)
+		b.mountsMu.Unlock()
+		if b.viewerCount() > 0 || mounted > 0 {
+			quiet = 0
+			continue
+		}
+		quiet += tick
+		if quiet >= idle {
+			log.Printf("beefkvm: no console window for %s and nothing mounted — ending session", idle)
+			b.teardownSession()
+			os.Exit(0)
 		}
 	}
 }
 
 func (b *bridge) readWS(sub *subscriber) {
+	defer close(sub.quit)
 	for {
 		_, msg, err := sub.conn.ReadMessage()
 		if err != nil {

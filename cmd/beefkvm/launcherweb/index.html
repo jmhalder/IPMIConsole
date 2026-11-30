@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>IPMI Console</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #111; --panel: #1a1a1a; --panel2: #222; --line: #2e2e2e; --line2: #444;
+    --text: #ddd; --muted: #888; --accent: #4a90e2; --ok: #6c6; --warn: #db4; --bad: #e66;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.45 "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel2); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .01em; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  header .spacer { flex: 1; }
+  main { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
+  aside { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; background: #151515; }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 8px; }
+  .side-head h2, section h2 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  #list { flex: 1; overflow: auto; padding: 0 8px 8px; }
+  .item { display: grid; grid-template-columns: 10px 1fr auto; gap: 10px; align-items: center; padding: 9px 10px; border-radius: 4px; cursor: pointer; border: 1px solid transparent; }
+  .item:hover { background: #1f1f1f; }
+  .item.sel { background: #1e2733; border-color: #2d4466; }
+  .item .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .host { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #3a3a3a; }
+  .dot.running { background: var(--ok); box-shadow: 0 0 6px #6c68; }
+  .dot.connecting { background: var(--warn); animation: pulse 1s infinite alternate; }
+  .dot.failed { background: var(--bad); }
+  @keyframes pulse { from { opacity: .35 } to { opacity: 1 } }
+  .item .act { display: flex; gap: 4px; }
+  .empty { color: var(--muted); padding: 18px 14px; font-size: 12px; }
+  .side-foot { border-top: 1px solid var(--line); padding: 10px 12px; display: flex; gap: 8px; }
+  #content { overflow: auto; padding: 22px 28px; }
+  .card { max-width: 640px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 20px 22px; }
+  .card h3 { margin: 0 0 16px; font-size: 16px; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr 110px; gap: 12px; }
+  label { display: block; margin-bottom: 12px; }
+  label > span { display: block; color: #aaa; font-size: 12px; margin-bottom: 4px; }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; background: #111; color: var(--text); border: 1px solid var(--line2); border-radius: 4px;
+    padding: 7px 9px; font: inherit; outline: none; }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #4a90e233; }
+  .check { display: flex; gap: 8px; align-items: center; margin: -2px 0 14px; color: #bbb; }
+  .check input { margin: 0; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  fieldset { border: 1px solid var(--line); border-radius: 5px; padding: 12px 14px 2px; margin: 6px 0 14px; }
+  legend { color: #aaa; font-size: 12px; padding: 0 6px; }
+  .cert { display: flex; gap: 10px; align-items: flex-start; background: #141414; border: 1px solid var(--line); border-radius: 5px; padding: 10px 12px; margin-bottom: 16px; }
+  .cert .badge { font-size: 11px; padding: 1px 7px; border-radius: 10px; white-space: nowrap; margin-top: 1px; }
+  .badge.ok { background: #1f3a1f; color: #9d9; border: 1px solid #2f5a2f; }
+  .badge.new { background: #3a331a; color: #ec6; border: 1px solid #5a4d22; }
+  .cert .fp { font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 11.5px; word-break: break-all; color: #bbb; }
+  .cert .meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  .actions { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+  .actions .spacer { flex: 1; }
+  button { background: #2a2a2a; color: var(--text); border: 1px solid var(--line2); padding: 6px 13px; font: inherit; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled) { background: #333; }
+  button:disabled { opacity: .55; cursor: default; }
+  button.primary { background: var(--accent); border-color: #5b9ce8; color: #fff; font-weight: 600; padding: 7px 18px; }
+  button.primary:hover:not(:disabled) { background: #5a9cec; }
+  button.danger { background: #3a1f1f; border-color: #6a2f2f; color: #f4c4c4; }
+  button.danger:hover:not(:disabled) { background: #5a2626; }
+  button.link { background: none; border: none; color: var(--accent); padding: 0 2px; }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  .msg { margin-top: 14px; padding: 10px 12px; border-radius: 4px; white-space: pre-wrap; font-size: 12.5px; display: none; }
+  .msg.show { display: block; }
+  .msg.err { background: #2a1616; border: 1px solid #5a2a2a; color: #f2c0c0; }
+  .msg.ok { background: #162a16; border: 1px solid #2a5a2a; color: #bfe9bf; }
+  .msg.info { background: #16202a; border: 1px solid #2a405a; color: #c0d8f2; }
+  section.sessions { max-width: 640px; margin-top: 22px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  td { padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  td.state { color: var(--muted); font-size: 12px; }
+  td.btns { text-align: right; white-space: nowrap; }
+  td.btns button { margin-left: 4px; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid #fff6; border-top-color: #fff; border-radius: 50%; animation: rot .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes rot { to { transform: rotate(360deg) } }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: 8px; padding: 0; width: min(620px, 92vw); box-shadow: 0 20px 60px #000a; }
+  dialog::backdrop { background: #0009; }
+  dialog .dh { padding: 16px 20px 0; font-size: 15px; font-weight: 600; }
+  dialog .db { padding: 12px 20px; }
+  dialog .df { padding: 12px 20px 16px; display: flex; gap: 8px; justify-content: flex-end; }
+  dialog .fpbig { font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 13px; background: #111; border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; line-height: 1.7; letter-spacing: .02em; }
+  dialog.warn .dh { color: #f2a0a0; }
+  #logbox { width: min(900px, 94vw); }
+  #logtext { font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 11.5px; white-space: pre-wrap; background: #0c0c0c; border: 1px solid var(--line); border-radius: 4px; padding: 10px; max-height: 60vh; overflow: auto; margin: 0; }
+  .drop { outline: 2px dashed var(--accent); outline-offset: -8px; }
+  kbd { background: #2a2a2a; border: 1px solid #444; border-radius: 3px; padding: 0 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>IPMI Console</h1>
+  <span class="sub">KVM &amp; virtual media for Avocent-based BMCs</span>
+  <span class="spacer"></span>
+  <button id="btn-logs" class="small">Manager log</button>
+  <button id="btn-quit" class="small" title="Disconnect everything and exit">Quit</button>
+</header>
+<main>
+  <aside>
+    <div class="side-head"><h2>Connections</h2><button id="btn-new" class="small">+ New</button></div>
+    <div id="list"></div>
+    <div class="side-foot">
+      <button id="btn-import" class="small" style="flex:1">Import .jnlp file…</button>
+      <input id="file-jnlp" type="file" accept=".jnlp,application/x-java-jnlp-file" hidden>
+    </div>
+  </aside>
+  <div id="content">
+    <div class="card">
+      <h3 id="form-title">New connection</h3>
+      <form id="form" autocomplete="off" onsubmit="return false">
+        <label><span>Name</span><input id="f-name" type="text" placeholder="e.g. ipmi2"></label>
+        <div class="row">
+          <label><span>BMC address (IP or hostname)</span><input id="f-host" type="text" placeholder="192.168.1.50 or ipmi.example.org" spellcheck="false"></label>
+          <label><span>KVM port</span><input id="f-port" type="number" min="1" max="65535" value="2068"></label>
+        </div>
+        <div class="row" style="grid-template-columns: 1fr 1fr">
+          <label><span>Username</span><input id="f-user" type="text" value="admin" spellcheck="false"></label>
+          <label><span>Password</span><input id="f-pass" type="password" autocomplete="new-password"></label>
+        </div>
+        <div class="check" id="remember-row"><input id="f-remember" type="checkbox"><label for="f-remember" style="margin:0" id="remember-label">Remember password</label></div>
+
+        <fieldset>
+          <legend>IPMI — power control, sensors, event log, serial console</legend>
+          <label><span>Login</span>
+            <select id="f-ipmi">
+              <option value="same">Same as console login</option>
+              <option value="separate">Separate IPMI login</option>
+              <option value="off">Off (console and virtual media only)</option>
+            </select>
+          </label>
+          <div class="row" id="ipmi-sep" style="grid-template-columns: 1fr 1fr; display:none">
+            <label><span>IPMI username</span><input id="f-ipmiuser" type="text" spellcheck="false"></label>
+            <label><span>IPMI password</span><input id="f-ipmipass" type="password" autocomplete="new-password"></label>
+          </div>
+        </fieldset>
+
+        <div class="row" style="grid-template-columns: 1fr 1fr">
+          <label><span>Initial video resolution</span>
+            <select id="f-res">
+              <option>1024x768</option><option>800x600</option><option>1280x1024</option><option>1280x800</option><option>1600x1200</option><option>1920x1080</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="cert" id="cert"></div>
+
+        <div class="actions">
+          <button id="btn-connect" class="primary">Connect</button>
+          <button id="btn-save">Save</button>
+          <span class="spacer"></span>
+          <button id="btn-delete" class="danger" hidden>Delete</button>
+        </div>
+        <div id="msg" class="msg"></div>
+      </form>
+    </div>
+
+    <section class="sessions" id="sessions-wrap" hidden>
+      <h2>Open sessions</h2>
+      <table><tbody id="sessions"></tbody></table>
+      <div class="hint">Closing a console window ends its BMC session after about 45 seconds, unless virtual media is still mounted.</div>
+    </section>
+  </div>
+</main>
+
+<dialog id="trust">
+  <div class="dh" id="trust-title">Trust this BMC's certificate?</div>
+  <div class="db">
+    <p id="trust-lead" style="margin-top:0"></p>
+    <div class="fpbig" id="trust-fp"></div>
+    <div class="hint" id="trust-info" style="margin-top:8px"></div>
+    <p class="hint" style="margin-bottom:0">These BMCs use a self-signed certificate, so it can't be checked against a certificate authority.
+      IPMI Console saves this fingerprint and refuses to connect if the certificate ever changes. Only continue if you're
+      on the network you expect.</p>
+  </div>
+  <div class="df"><button id="trust-cancel">Cancel</button><button id="trust-ok" class="primary">Trust and connect</button></div>
+</dialog>
+
+<dialog id="logbox">
+  <div class="dh" id="log-title">Log</div>
+  <div class="db"><pre id="logtext"></pre></div>
+  <div class="df"><span class="hint" id="log-path" style="flex:1; align-self:center"></span><button id="log-refresh">Refresh</button><button id="log-close" class="primary">Close</button></div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const H = { 'Content-Type': 'application/json', 'X-IPMIConsole': '1' };
+let state = { profiles: [], sessions: [], credStore: false };
+let selId = null;           // selected profile id, null = new
+let importedPass = false;   // password field was filled from a .jnlp
+let busy = false;
+
+async function api(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: H, body: JSON.stringify(body || {}) });
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (!r.ok) { const e = new Error(j.error || r.statusText); e.kind = j.kind; throw e; }
+  return j;
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtFP(fp) { return (fp || '').toUpperCase().match(/.{2}/g)?.join(':') || ''; }
+function fmtFPBlock(fp) { const p = fmtFP(fp).split(':'); const rows = []; for (let i = 0; i < p.length; i += 16) rows.push(p.slice(i, i + 16).join(':')); return rows.join('\n'); }
+function profile(id) { return state.profiles.find(p => p.id === id); }
+function sessionFor(id) { return state.sessions.find(s => s.profileId === id); }
+
+function showMsg(text, kind = 'err', withLog = false) {
+  const m = $('msg');
+  m.className = 'msg show ' + kind;
+  m.textContent = text;
+  requestAnimationFrame(() => m.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+  if (withLog && selId) {
+    const b = document.createElement('button');
+    b.className = 'link'; b.textContent = 'View log';
+    b.onclick = () => showLog(selId);
+    m.append('\n', b);
+  }
+}
+function clearMsg() { $('msg').className = 'msg'; $('msg').textContent = ''; }
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/state');
+    if (!r.ok) return;
+    state = await r.json();
+  } catch (_) { return; }
+  renderList(); renderSessions(); renderCert(); renderRemember();
+}
+
+function renderList() {
+  const list = $('list');
+  if (!state.profiles.length) {
+    list.innerHTML = '<div class="empty">No saved connections yet. Fill in the form, or import one of your old <b>.jnlp</b> files (you can also drag it onto this window).</div>';
+    return;
+  }
+  list.innerHTML = state.profiles.map(p => {
+    const s = sessionFor(p.id);
+    const st = s ? s.state : '';
+    return `<div class="item ${p.id === selId ? 'sel' : ''}" data-id="${esc(p.id)}">
+      <span class="dot ${esc(st)}" title="${esc(st || 'not connected')}"></span>
+      <div style="min-width:0"><div class="name">${esc(p.name)}</div><div class="host">${esc(p.user)}@${esc(p.host)}${p.port !== 2068 ? ':' + p.port : ''}</div></div>
+      <div class="act">${st === 'running' ? '<button class="small" data-open>Show</button>' : ''}</div>
+    </div>`;
+  }).join('');
+  list.querySelectorAll('.item').forEach(el => {
+    el.onclick = e => {
+      const id = el.dataset.id;
+      if (e.target.matches('[data-open]')) { api('/api/session/open', { id }).catch(err => alert(err.message)); return; }
+      select(id);
+    };
+    el.ondblclick = e => { if (!e.target.closest('button')) { select(el.dataset.id); connect(); } };
+  });
+}
+
+function renderSessions() {
+  const rows = state.sessions.filter(s => s.state !== 'failed');
+  $('sessions-wrap').hidden = rows.length === 0;
+  $('sessions').innerHTML = rows.map(s => `<tr data-id="${esc(s.profileId)}">
+      <td><span class="dot ${esc(s.state)}" style="display:inline-block;margin-right:8px"></span><b>${esc(s.name)}</b> <span class="hint">${esc(s.host)}</span></td>
+      <td class="state">${s.state === 'running' ? 'connected since ' + new Date(s.started).toLocaleTimeString() : esc(s.state) + '…'}</td>
+      <td class="btns">${s.state === 'running' ? '<button class="small" data-a="open">Show window</button>' : ''}<button class="small" data-a="log">Log</button><button class="small danger" data-a="stop">Disconnect</button></td>
+    </tr>`).join('');
+  $('sessions').querySelectorAll('button').forEach(b => b.onclick = async () => {
+    const id = b.closest('tr').dataset.id;
+    try {
+      if (b.dataset.a === 'open') await api('/api/session/open', { id });
+      if (b.dataset.a === 'stop') { await api('/api/session/stop', { id }); refresh(); }
+      if (b.dataset.a === 'log') showLog(id);
+    } catch (e) { alert(e.message); }
+  });
+  updateConnectButton();
+}
+
+function renderCert() {
+  const p = selId && profile(selId);
+  const el = $('cert');
+  if (p && p.pin) {
+    el.innerHTML = `<span class="badge ok">trusted</span><div style="flex:1;min-width:0">
+      <div class="fp">${esc(fmtFP(p.pin))}</div>${p.pinInfo ? `<div class="meta">${esc(p.pinInfo)}</div>` : ''}</div>
+      <button class="link small" id="btn-forget" title="Forget the saved fingerprint; you'll be asked to confirm it again on next connect">Forget</button>`;
+    $('btn-forget').onclick = async () => {
+      if (!confirm('Forget the trusted certificate for ' + p.name + '? You will be asked to confirm it again on the next connect.')) return;
+      await api('/api/profile/forget-pin', { id: p.id }); refresh();
+    };
+  } else {
+    el.innerHTML = `<span class="badge new">not yet trusted</span><div class="meta" style="margin:0">On the first connect you'll be shown the BMC's certificate fingerprint to confirm.</div>`;
+  }
+}
+
+function renderRemember() {
+  const row = $('remember-row');
+  if (!state.credStore) {
+    row.style.display = 'none';
+    return;
+  }
+  row.style.display = '';
+  $('remember-label').textContent = 'Remember password in ' + (state.credName || 'the credential store');
+  const p = selId && profile(selId);
+  if (!$('f-pass').value && p) {
+    $('f-pass').placeholder = p.savedPass ? '•••••••• saved' : '';
+  }
+  if (p && p.ipmiMode === 'separate' && !$('f-ipmipass').value) {
+    $('f-ipmipass').placeholder = p.savedIpmiPass ? '•••••••• saved' : '';
+  }
+}
+
+function updateConnectButton() {
+  const b = $('btn-connect');
+  const s = selId && sessionFor(selId);
+  if (busy) return;
+  b.innerHTML = s && s.state === 'running' ? 'Show console' : 'Connect';
+}
+
+function select(id) {
+  selId = id; importedPass = false;
+  const p = id ? profile(id) : null;
+  $('form-title').textContent = p ? p.name : 'New connection';
+  $('f-name').value = p ? p.name : '';
+  $('f-host').value = p ? p.host : '';
+  $('f-port').value = p ? p.port : 2068;
+  $('f-user').value = p ? p.user : 'admin';
+  $('f-pass').value = ''; $('f-pass').placeholder = '';
+  $('f-ipmipass').value = ''; $('f-ipmipass').placeholder = '';
+  $('f-remember').checked = p ? !!p.savedPass : false;
+  $('f-ipmi').value = p ? p.ipmiMode : 'same';
+  $('f-ipmiuser').value = p ? (p.ipmiUser || '') : '';
+  $('f-res').value = p && p.res ? p.res : '1024x768';
+  $('btn-delete').hidden = !p;
+  $('f-name').dataset.touched = p ? '1' : '';
+  syncIpmi(); clearMsg(); renderList(); renderCert(); renderRemember(); updateConnectButton();
+  if (!p) $('f-host').focus();
+}
+
+function syncIpmi() { $('ipmi-sep').style.display = $('f-ipmi').value === 'separate' ? 'grid' : 'none'; }
+$('f-ipmi').onchange = syncIpmi;
+
+function formProfile() {
+  return {
+    id: selId || '',
+    name: $('f-name').value.trim(),
+    host: $('f-host').value.trim(),
+    port: parseInt($('f-port').value, 10) || 2068,
+    user: $('f-user').value.trim(),
+    ipmiMode: $('f-ipmi').value,
+    ipmiUser: $('f-ipmiuser').value.trim(),
+    res: $('f-res').value,
+  };
+}
+
+async function save(quiet) {
+  const r = await api('/api/profile/save', {
+    profile: formProfile(),
+    password: $('f-pass').value,
+    ipmiPassword: $('f-ipmipass').value,
+    remember: state.credStore && $('f-remember').checked,
+  });
+  selId = r.profile.id;
+  $('form-title').textContent = r.profile.name;
+  $('btn-delete').hidden = false;
+  await refresh();
+  if (r.warning) showMsg(r.warning, 'err');
+  else if (!quiet) showMsg('Saved.' + ($('f-remember').checked && state.credStore ? ' Password stored in ' + state.credName + '.' : ''), 'ok');
+  return r.profile;
+}
+
+function setBusy(on, label) {
+  busy = on;
+  const b = $('btn-connect');
+  b.disabled = on; $('btn-save').disabled = on;
+  if (on) b.innerHTML = '<span class="spin"></span>' + esc(label || 'Connecting…');
+  else updateConnectButton();
+}
+
+async function connect() {
+  clearMsg();
+  const s = selId && sessionFor(selId);
+  if (s && s.state === 'running') { try { await api('/api/session/open', { id: selId }); } catch (e) { showMsg(e.message); } return; }
+  setBusy(true, 'Saving…');
+  try {
+    await save(true);
+    setBusy(true, 'Logging in to BMC…');
+    await doConnect();
+  } catch (e) {
+    handleConnectError(e);
+  } finally {
+    setBusy(false); refresh();
+  }
+}
+
+async function doConnect() {
+  const r = await api('/api/connect', { id: selId, password: $('f-pass').value, ipmiPassword: $('f-ipmipass').value });
+  if (r.warning) showMsg(r.warning + (r.url ? '\n\nOpen this address in a browser: ' + r.url : ''), 'info');
+  else showMsg('Connected — the console opened in its own window.', 'ok');
+  if (importedPass && !$('f-remember').checked) {
+    showMsg('Connected. This password came from the .jnlp file — tick “Remember password” and Save if you want it kept, then delete the old .jnlp, which stores it in plain text.', 'info');
+  }
+}
+
+async function handleConnectError(e) {
+  if (e.kind === 'needPin') { return trustFlow(false); }
+  if (e.kind === 'needPassword') { showMsg('Enter the password for ' + $('f-user').value + '.'); $('f-pass').focus(); return; }
+  if (e.kind === 'needIpmiPassword') { showMsg(e.message); $('f-ipmipass').focus(); return; }
+  if (e.kind === 'pin') {
+    showMsg(e.message, 'err', true);
+    const m = $('msg'); const b = document.createElement('button');
+    b.className = 'link'; b.textContent = 'Check the certificate again…';
+    b.onclick = () => trustFlow(true);
+    m.append('   ', b);
+    return;
+  }
+  showMsg(e.message, 'err', true);
+}
+
+async function trustFlow(changed) {
+  const p = profile(selId);
+  setBusy(true, 'Reading certificate…');
+  let fp;
+  try { fp = await api('/api/fetch-pin', { id: selId }); }
+  catch (e) { setBusy(false); showMsg(e.message, 'err'); return; }
+  setBusy(false);
+  const d = $('trust');
+  d.classList.toggle('warn', changed);
+  $('trust-title').textContent = changed ? 'The certificate for ' + p.name + ' has changed' : 'First connection to ' + p.name;
+  $('trust-lead').textContent = changed
+    ? 'The BMC is now presenting a different certificate than the one you trusted. That is expected after a BMC firmware update, reset or replacement, and suspicious otherwise.'
+    : p.host + ':' + p.port + ' presented this certificate (SHA-256):';
+  $('trust-fp').textContent = fmtFPBlock(fp.fingerprint);
+  $('trust-info').textContent = fp.info || '';
+  $('trust-ok').textContent = changed ? 'Trust the new certificate and connect' : 'Trust and connect';
+  d.showModal();
+  const ok = await new Promise(res => { $('trust-ok').onclick = () => res(true); $('trust-cancel').onclick = () => res(false); d.oncancel = () => res(false); });
+  d.close();
+  if (!ok) { showMsg('Not connected. The certificate was not trusted.', 'info'); return; }
+  setBusy(true, 'Logging in to BMC…');
+  try {
+    await api('/api/profile/trust', { id: selId, fingerprint: fp.fingerprint, info: fp.info || '' });
+    await refresh();
+    await doConnect();
+  } catch (e) { handleConnectError(e); }
+  finally { setBusy(false); refresh(); }
+}
+
+async function showLog(id) {
+  const p = profile(id);
+  $('log-title').textContent = id === 'manager' ? 'Manager log' : 'Log — ' + (p ? p.name : id);
+  const load = async () => {
+    const r = await fetch('/api/log?id=' + encodeURIComponent(id));
+    const t = r.ok ? await r.text() : '(no log yet)';
+    $('logtext').textContent = t || '(empty)';
+    $('logtext').scrollTop = $('logtext').scrollHeight;
+  };
+  $('log-path').textContent = 'Logs folder: ' + (state.logDir || '');
+  $('log-refresh').onclick = load;
+  $('log-close').onclick = () => $('logbox').close();
+  await load();
+  $('logbox').showModal();
+}
+
+async function importJNLP(text, filename) {
+  try {
+    const j = await api('/api/import-jnlp', { text });
+    select(null);
+    $('f-name').value = j.name || j.host;
+    $('f-host').value = j.host;
+    $('f-port').value = j.port || 2068;
+    $('f-user').value = j.user || 'admin';
+    if (j.password) { $('f-pass').value = j.password; importedPass = true; }
+    $('form-title').textContent = 'New connection (from ' + (filename || '.jnlp') + ')';
+    showMsg('Imported ' + j.host + (j.password ? ' including its saved password' : '') + '. Review the details, then Save or Connect.' +
+      (j.password ? '\nThe .jnlp file stores that password in plain text, so delete it once this connection works.' : ''), 'info');
+  } catch (e) { showMsg(e.message); }
+}
+
+$('btn-new').onclick = () => select(null);
+$('btn-save').onclick = async () => { clearMsg(); try { await save(false); } catch (e) { showMsg(e.message); } };
+$('btn-connect').onclick = connect;
+$('btn-delete').onclick = async () => {
+  const p = profile(selId); if (!p) return;
+  if (!confirm('Delete the connection “' + p.name + '”' + (p.savedPass ? ' and its saved password' : '') + '?')) return;
+  await api('/api/profile/delete', { id: p.id }); selId = null; await refresh(); select(null);
+};
+$('btn-import').onclick = () => $('file-jnlp').click();
+$('file-jnlp').onchange = async e => { const f = e.target.files[0]; if (f) importJNLP(await f.text(), f.name); e.target.value = ''; };
+$('btn-logs').onclick = () => showLog('manager');
+$('btn-quit').onclick = async () => {
+  const live = state.sessions.filter(s => s.state === 'running').length;
+  if (live && !confirm('Disconnect ' + live + ' open session(s) and quit?')) return;
+  try { await api('/api/quit'); } catch (_) {}
+  document.body.innerHTML = '<div style="padding:40px;color:#888">IPMI Console has quit. You can close this window.</div>';
+  setTimeout(() => window.close(), 400);
+};
+['f-host','f-user','f-pass','f-name'].forEach(id => $(id).addEventListener('keydown', e => { if (e.key === 'Enter') connect(); }));
+$('f-host').addEventListener('input', () => { if (!selId && !$('f-name').dataset.touched) $('f-name').value = $('f-host').value.split('.')[0]; });
+$('f-name').addEventListener('input', () => { $('f-name').dataset.touched = '1'; });
+
+// Drag a .jnlp onto the window to import it.
+document.addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drop'); });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drop'); });
+document.addEventListener('drop', async e => {
+  e.preventDefault(); document.body.classList.remove('drop');
+  const f = e.dataTransfer.files[0];
+  if (f) importJNLP(await f.text(), f.name);
+});
+
+// Heartbeat: the manager exits on its own once this window is closed and no
+// consoles remain open.
+setInterval(() => api('/api/ping').catch(() => {}), 5000);
+api('/api/ping').catch(() => {});
+setInterval(refresh, 2000);
+refresh().then(() => { if (state.profiles.length) select(state.profiles[0].id); else select(null); });
+</script>
+</body>
+</html>

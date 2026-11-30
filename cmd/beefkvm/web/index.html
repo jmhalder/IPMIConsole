@@ -277,6 +277,11 @@ const params = new URLSearchParams(location.search);
 const token = params.get('t') || '';
 function tokenQuery() { return token ? '?t=' + encodeURIComponent(token) : ''; }
 
+// Window title = connection name, so several console windows are easy to tell apart.
+fetch('/api/info' + tokenQuery()).then(r => r.ok ? r.json() : null).then(j => {
+  if (j && j.title) document.title = j.title + ' — IPMI Console';
+}).catch(() => {});
+
 // --- WebSocket for video ---
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
